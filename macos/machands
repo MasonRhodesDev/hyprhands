@@ -180,7 +180,6 @@ def describe_state(state):
     return "\n".join(parts)
 
 
-# ---------------------------------------------------------------- serve: hyprhands framing on stdio
 
 
 def read_frame(stream):
@@ -238,7 +237,6 @@ def serve(monitor):
             session.close()
 
 
-# ---------------------------------------------------------------- mcp
 
 
 TOOLS = [
@@ -362,7 +360,7 @@ def mcp():
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "machands", "version": "0.1.0"},
-                "instructions": "Computer use on this Mac through Hammerspoon. Coordinates are screen points; the screenshot tool returns an image whose pixels are points. Prefer tree plus press for controls, screenshot plus click otherwise. The owner taking the mouse or keyboard stops all input.",
+                "instructions": "Computer use on this Mac through Hammerspoon. Coordinates are screen points; the screenshot tool returns an image whose pixels are points. Prefer tree plus press for controls, screenshot plus click otherwise. When the owner uses the mouse or keyboard during or just after a call, input is refused until 10 seconds pass without them; wait and retry rather than working around it.",
             }})
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": mid, "result": {}})
@@ -379,7 +377,6 @@ def mcp():
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no method " + str(method)}})
 
 
-# ---------------------------------------------------------------- cli
 
 
 def main(argv=None):
