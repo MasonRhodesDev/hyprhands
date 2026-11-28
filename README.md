@@ -164,8 +164,10 @@ machands stop | resume            refuse all input until resume
 
 Coordinates are logical points of the driven screen. The tree comes back as a flat list of AX
 nodes with ids that `press` (AXPress) and the `ax_*` requests act on. While a session drives,
-the screen gets a tape frame and a caption, hidden for every capture. Input is refused once the
-owner's own mouse or keyboard events arrive (machands tags its own), while the stop file exists,
+the screen gets a tape frame and a caption, hidden for every capture. Once the owner's own mouse
+or keyboard events arrive (machands tags its own), the session in flight is refused for good and
+every later call is refused until 10 seconds pass without them. Input is also refused while the
+stop file exists,
 while the screen is locked, and for combos bound in AeroSpace. Typing is refused while macOS
 secure input is on, so a password or Touch ID prompt is always the owner's.
 

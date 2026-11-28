@@ -19,6 +19,7 @@ local AX_TIMEOUT = 0.25
 local VALUE_CHARS = 2000
 local LABEL_VALUE_CHARS = 120
 local TOLERANCE = 64
+local COOLOFF = 10
 
 local sessions = {}
 local refs = {}
@@ -27,6 +28,10 @@ local nextId = 0
 local overlay = nil
 local lingerTimer = nil
 local watcher = nil
+local watcherTimer = nil
+local sweeper = nil
+local ownerAt = 0
+local agentCursor = { x = -1e6, y = -1e6 }
 
 local function newId(prefix)
   nextId = nextId + 1
@@ -182,26 +187,40 @@ local function liveSessions()
   return n
 end
 
+local function closeOverlay()
+  if liveSessions() == 0 and overlay then
+    overlay.canvas:delete()
+    overlay = nil
+  end
+end
+
+local function ownerQuietFor()
+  return hs.timer.secondsSinceEpoch() - ownerAt
+end
+
 local function stopWatcherIfIdle()
   if liveSessions() > 0 then return end
-  if watcher then watcher:stop() watcher = nil end
   if lingerTimer then lingerTimer:stop() end
-  lingerTimer = hs.timer.doAfter(LINGER, function()
-    if liveSessions() == 0 and overlay then
-      overlay.canvas:delete()
-      overlay = nil
+  lingerTimer = hs.timer.doAfter(LINGER, closeOverlay)
+  if watcherTimer then watcherTimer:stop() end
+  watcherTimer = hs.timer.doAfter(COOLOFF, function()
+    if liveSessions() == 0 then
+      if watcher then watcher:stop() watcher = nil end
+      if sweeper then sweeper:stop() sweeper = nil end
     end
   end)
 end
 
 local function latch(reason)
+  ownerAt = hs.timer.secondsSinceEpoch()
   for _, s in pairs(sessions) do
     if not s.takeover then s.takeover = reason end
   end
-  caption("stopped: " .. reason, true)
+  if liveSessions() > 0 then caption("stopped: " .. reason, true) end
 end
 
 local function startWatcher()
+  if watcherTimer then watcherTimer:stop() watcherTimer = nil end
   if watcher then return end
   watcher = hs.eventtap.new({
     types.mouseMoved, types.leftMouseDown, types.rightMouseDown, types.leftMouseDragged,
@@ -210,14 +229,10 @@ local function startWatcher()
     if M.ours(event) then return false end
     local t = event:getType()
     if t == types.mouseMoved or t == types.leftMouseDragged then
-      for _, s in pairs(sessions) do
-        if s.cursor and not s.takeover then
-          local p = hs.mouse.absolutePosition()
-          local dx, dy = p.x - s.cursor.x, p.y - s.cursor.y
-          if dx * dx + dy * dy > TOLERANCE * TOLERANCE then
-            latch("the owner moved the mouse")
-          end
-        end
+      local p = hs.mouse.absolutePosition()
+      local dx, dy = p.x - agentCursor.x, p.y - agentCursor.y
+      if dx * dx + dy * dy > TOLERANCE * TOLERANCE then
+        latch("the owner moved the mouse")
       end
     elseif t == types.keyDown then
       latch("the owner pressed a key")
@@ -245,6 +260,10 @@ local function sweep()
   for id, j in pairs(jobs) do
     if now - j.started > 60 then jobs[id] = nil end
   end
+end
+
+local function startSweeper()
+  if not sweeper then sweeper = hs.timer.doEvery(5, sweep) end
 end
 
 local function session(req)
@@ -405,12 +424,17 @@ end
 
 local function refuseInput(s)
   if s.takeover then error("refused: " .. s.takeover) end
+  local quiet = ownerQuietFor()
+  if quiet < COOLOFF then
+    error(string.format("refused: the owner used the Mac %.0fs ago (input resumes after %ds without them)", quiet, COOLOFF))
+  end
   if exists(STOP_FILE) then error("refused: the stop file exists (machands resume clears it)") end
   if screenLocked() then error("refused: the screen is locked") end
 end
 
 local function afterInput(s)
   s.cursor = hs.mouse.absolutePosition()
+  agentCursor = s.cursor
 end
 
 local function mouseEvent(kind, point)
@@ -487,12 +511,14 @@ function ops.hello(req)
     cursor = hs.mouse.absolutePosition(), client = req.client or "",
   }
   if lingerTimer then lingerTimer:stop() lingerTimer = nil end
+  agentCursor = hs.mouse.absolutePosition()
   if not req.quiet then
     if overlay and overlay.screen:id() ~= screen:id() then overlay.canvas:delete() overlay = nil end
     if not overlay then overlay = drawOverlay(screen) end
     caption(req.client and (req.client .. " is driving") or "driving")
   end
   startWatcher()
+  startSweeper()
   local n = 0
   for _ in pairs(sessions[id].binds) do n = n + 1 end
   return {
