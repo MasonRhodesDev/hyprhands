@@ -130,6 +130,45 @@ Apps that speak AT-SPI (GTK, Chromium, Electron and others) expose a tree. Chrom
 pixels on a fractionally scaled monitor; hyprhands notices and scales it back. Apps without
 accessibility (kitty, most games) answer `no_app`, so fall back to screenshots there.
 
+## macOS
+
+`macos/` gives a Mac the same hands without a daemon or a signing identity of its own.
+[Hammerspoon](https://www.hammerspoon.org) holds the Screen Recording and Accessibility grants
+under its own Developer ID, so they survive updates, and `machands.lua` runs inside it. The
+`machands` command (Python 3, standard library only) reaches it through Hammerspoon's `hs` CLI.
+
+Setup on the Mac:
+
+1. Install Hammerspoon, grant it Accessibility and Screen Recording, and put `machands.lua` in
+   `~/.hammerspoon/`.
+2. In `~/.hammerspoon/init.lua`, load it and keep any key remapper away from its events:
+
+   ```lua
+   require("hs.ipc")
+   Machands = require("machands")
+   ```
+
+   An existing `hs.eventtap` that rewrites keys should return `false` early for
+   `Machands.ours(event)`, or it will remap what an agent types.
+3. Put `machands` on `PATH` and run `machands doctor`.
+
+Then:
+
+```
+machands shot | click X Y | type TEXT | key cmd+space | scroll N | tree | press ID | state
+machands serve                    the hyprhands framed protocol on stdio, for jev over ssh
+machands mcp                      an MCP server on stdio (screenshot, click, type_text, key,
+                                  scroll, tree, press, state, open_app)
+machands stop | resume            refuse all input until resume
+```
+
+Coordinates are logical points of the driven screen. The tree comes back as a flat list of AX
+nodes with ids that `press` (AXPress) and the `ax_*` requests act on. While a session drives,
+the screen gets a tape frame and a caption, hidden for every capture. Input is refused once the
+owner's own mouse or keyboard events arrive (machands tags its own), while the stop file exists,
+while the screen is locked, and for combos bound in AeroSpace. Typing is refused while macOS
+secure input is on, so a password or Touch ID prompt is always the owner's.
+
 ## The demos
 
 The clips above are real hyprhands sessions recorded in a QEMU VM with
