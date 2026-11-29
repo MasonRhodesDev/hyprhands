@@ -33,6 +33,7 @@ local refSubroles = {}
 local refBase = 0
 local treeBases = {}
 local jobs = {}
+local ripples = {}
 local nextId = 0
 local overlay = nil
 local lingerTimer = nil
@@ -231,7 +232,11 @@ local function ripple(screen, x, y)
   r[1] = { type = "circle", action = "stroke", strokeWidth = 3, strokeColor = { hex = "#7cff00" } }
   r:show()
   r:hide(0.45)
-  hs.timer.doAfter(0.6, function() r:delete() end)
+  local id = newId("r")
+  ripples[id] = hs.timer.doAfter(0.6, function()
+    r:delete()
+    ripples[id] = nil
+  end)
 end
 
 local function liveSessions()
@@ -456,6 +461,9 @@ local function walkTree(s, root, done)
       local ph = axString(el:attributeValue("AXPlaceholderValue"))
       if ph then node.placeholder = ph end
     end
+    if (role == "AXStaticText" or role == "AXHeading") and node.label == "" and value and string.find(value, "%S") then
+      node.value = string.sub(value, 1, VALUE_CHARS)
+    end
     if (role == "AXCheckBox" or role == "AXRadioButton" or role == "AXSwitch") and type(rawValue) == "number" then
       node.checked = rawValue ~= 0
     end
@@ -465,7 +473,9 @@ local function walkTree(s, root, done)
     if role ~= "AXMenu" and not offScreen(frame, sf.w, sf.h) then
       local kids = el:attributeValue("AXChildren")
       if type(kids) == "table" then
-        for _, k in ipairs(kids) do queue[#queue + 1] = { k, id } end
+        for _, k in ipairs(kids) do
+          if k ~= el and k ~= root then queue[#queue + 1] = { k, id } end
+        end
       end
     end
   end
@@ -496,9 +506,6 @@ local function refuseInput(s)
   end
   if exists(STOP_FILE) then error("refused: the stop file exists (machands resume clears it)") end
   if screenLocked() then error("refused: the screen is locked") end
-end
-
-local function refuseSecure()
   if hs.eventtap.isSecureInputEnabled() then
     error("refused: secure input is on (a password field has the keyboard, and it is the owner's)")
   end
@@ -537,13 +544,10 @@ local function click(s, x, y, button, count)
   ripple(s.screen, x, y)
 end
 
-local PRINTABLE_ALONE = "^.$"
-
 local function key(s, combo)
   local mods, k = parseCombo(combo, "+")
   local bound = bindsCache[comboKey(mods, k)]
   if bound then error("refused: " .. combo .. " is an AeroSpace bind (" .. bound .. ")") end
-  if #mods == 0 and string.match(k, PRINTABLE_ALONE) then refuseSecure() end
   if not hs.keycodes.map[k] then error("no key named " .. k) end
   local d = hs.eventtap.event.newKeyEvent(mods, k, true)
   local u = hs.eventtap.event.newKeyEvent(mods, k, false)
@@ -631,10 +635,11 @@ function ops.screenshot(req)
   jobs[job] = { started = now() }
   local shown = overlay
   if shown then shown.canvas:hide() end
-  hs.timer.doAfter(shown and CAPTURE_SETTLE or 0, function()
+  jobs[job].timer = hs.timer.doAfter(shown and CAPTURE_SETTLE or 0, function()
     local ok, w, h = pcall(captureTo, s, path, format, req.logical)
     if shown and overlay == shown then shown.canvas:show() end
     if not jobs[job] then return end
+    jobs[job].timer = nil
     if ok then
       jobs[job].result = { ok = true, path = path, width = w, height = h, format = format }
     else
@@ -724,7 +729,6 @@ end
 function ops.ax_set_value(req)
   local s = session(req)
   refuseInput(s)
-  refuseSecure()
   local el, subrole = ref(req)
   if subrole == "AXSecureTextField" then error("refused: that is a password field, and it is the owner's") end
   if type(req.text) ~= "string" then error("text must be a string") end
@@ -800,14 +804,12 @@ function ops.type(req)
   if utf8.len(text) == nil then error("text is not valid UTF-8") end
   if utf8.len(text) > TYPE_MAX then error("text is over " .. TYPE_MAX .. " characters") end
   refuseInput(s)
-  refuseSecure()
   return startJob(function()
     local n = 0
     for _, code in utf8.codes(text) do
       if n % TYPE_CHUNK == 0 then
         if n > 0 then hs.coroutineApplicationYield() end
         refuseInput(s)
-        refuseSecure()
       end
       typeChar(s, utf8.char(code))
       n = n + 1
