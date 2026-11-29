@@ -5,12 +5,12 @@ local types = hs.eventtap.event.types
 local props = hs.eventtap.event.properties
 
 M.TAG = 0x6d616368
-M.VERSION = "0.1.0"
+M.VERSION = "0.2.0"
 
 local HOME = os.getenv("HOME")
 local STATE_DIR = HOME .. "/.local/state/machands"
 local STOP_FILE = STATE_DIR .. "/stop"
-local SESSION_IDLE = 20
+local SESSION_IDLE = 300
 local LINGER = 2.5
 local TREE_NODE_CAP = 3000
 local TREE_TIME_CAP = 2.0
@@ -19,24 +19,38 @@ local AX_TIMEOUT = 0.25
 local VALUE_CHARS = 2000
 local LABEL_VALUE_CHARS = 120
 local TOLERANCE = 64
-local COOLOFF = 10
+local COOLOFF = 5
 local CAPTURE_SETTLE = 0.06
+local TYPE_CHUNK = 8
+local TYPE_MAX = 20000
+local MAX_CLICKS = 3
+local JOB_TTL = 120
+local BINDS_TTL = 60
 
 local sessions = {}
 local refs = {}
+local refSubroles = {}
+local refBase = 0
+local treeBases = {}
 local jobs = {}
 local nextId = 0
 local overlay = nil
 local lingerTimer = nil
 local watcher = nil
-local watcherTimer = nil
-local sweeper = nil
+local guardTimer = nil
 local ownerAt = 0
 local agentCursor = { x = -1e6, y = -1e6 }
+local bindsCache = {}
+local bindsAt = -1e9
+local bindsLoading = false
+
+local function now()
+  return hs.timer.secondsSinceEpoch()
+end
 
 local function newId(prefix)
   nextId = nextId + 1
-  return string.format("%s%d-%d", prefix, math.floor(hs.timer.secondsSinceEpoch()), nextId)
+  return string.format("%s%d-%d", prefix, math.floor(now()), nextId)
 end
 
 local function exists(path)
@@ -47,7 +61,7 @@ local function ensureStateDir()
   hs.fs.mkdir(HOME .. "/.local")
   hs.fs.mkdir(HOME .. "/.local/state")
   hs.fs.mkdir(STATE_DIR)
-  hs.execute("/bin/chmod 700 '" .. STATE_DIR .. "'")
+  os.execute("/bin/chmod 700 '" .. STATE_DIR .. "'")
 end
 
 function M.ours(event)
@@ -94,15 +108,23 @@ local function screenLocked()
   return p.CGSSessionScreenIsLocked == true
 end
 
-local function normalizeCombo(combo)
-  local parts = {}
-  for part in string.gmatch(string.lower(combo), "[^+%-]+") do parts[#parts + 1] = part end
-  local key = table.remove(parts)
-  local aliases = { command = "cmd", option = "alt", opt = "alt", control = "ctrl" }
-  local mods = {}
-  for _, m in ipairs(parts) do mods[#mods + 1] = aliases[m] or m end
-  table.sort(mods)
-  return mods, key
+local MOD_NAMES = {
+  cmd = "cmd", command = "cmd", super = "cmd", alt = "alt", option = "alt", opt = "alt",
+  ctrl = "ctrl", control = "ctrl", shift = "shift", fn = "fn",
+}
+
+local KEY_NAMES = {
+  enter = "return", ["return"] = "return", esc = "escape", escape = "escape",
+  backspace = "delete", delete = "delete", del = "forwarddelete", forwarddelete = "forwarddelete",
+  comma = ",", period = ".", slash = "/", backslash = "\\", semicolon = ";", quote = "'",
+  minus = "-", equal = "=", backtick = "`", grave = "`",
+  leftsquarebracket = "[", rightsquarebracket = "]", space = "space", tab = "tab",
+  up = "up", down = "down", left = "left", right = "right",
+}
+
+local function canonicalKey(k)
+  k = string.lower(k)
+  return KEY_NAMES[k] or k
 end
 
 local function comboKey(mods, key)
@@ -113,24 +135,54 @@ local function comboKey(mods, key)
   return table.concat(all, "+")
 end
 
-local bindsCache = nil
-local bindsAt = 0
+local function parseCombo(combo, sep)
+  if type(combo) ~= "string" or combo == "" then error("no key combo given") end
+  local parts = {}
+  local key
+  local body = combo
+  if #combo > 1 and string.sub(combo, -1) == sep and string.sub(combo, -2, -2) == sep then
+    key = sep
+    body = string.sub(combo, 1, -3)
+  end
+  for part in string.gmatch(body, "[^" .. (sep == "-" and "%-" or "%+") .. "]+") do parts[#parts + 1] = part end
+  if not key then
+    if combo == sep then key = sep else key = table.remove(parts) end
+  end
+  if not key then error("no key in combo " .. combo) end
+  local mods = {}
+  for _, m in ipairs(parts) do
+    local name = MOD_NAMES[string.lower(m)]
+    if not name then error("unknown modifier " .. m .. " in " .. combo) end
+    mods[#mods + 1] = name
+  end
+  return mods, canonicalKey(key)
+end
 
-local function loadBinds()
-  if bindsCache and hs.timer.secondsSinceEpoch() - bindsAt < 60 then return bindsCache end
-  local binds = {}
-  local out, ok = hs.execute("aerospace config --get mode.main.binding --json 2>/dev/null", true)
-  if ok and out and #out > 0 then
-    local decoded = json.decode(out)
-    if type(decoded) == "table" then
-      for combo, action in pairs(decoded) do
-        local mods, key = normalizeCombo(combo)
+local function refreshBinds()
+  if bindsLoading or now() - bindsAt < BINDS_TTL then return end
+  bindsLoading = true
+  local task = hs.task.new("/bin/zsh", function(code, out)
+    bindsLoading = false
+    bindsAt = now()
+    if code ~= 0 or not out or #out == 0 then return end
+    local ok, decoded = pcall(json.decode, out)
+    if not ok or type(decoded) ~= "table" then return end
+    local binds = {}
+    for combo, action in pairs(decoded) do
+      local okParse, mods, key = pcall(parseCombo, combo, "-")
+      if okParse then
         binds[comboKey(mods, key)] = type(action) == "table" and table.concat(action, "; ") or tostring(action)
       end
     end
-  end
-  bindsCache, bindsAt = binds, hs.timer.secondsSinceEpoch()
-  return binds
+    bindsCache = binds
+  end, { "-lc", "aerospace config --get mode.main.binding --json 2>/dev/null" })
+  if not task or not task:start() then bindsLoading = false end
+end
+
+local function bindCount()
+  local n = 0
+  for _ in pairs(bindsCache) do n = n + 1 end
+  return n
 end
 
 local function drawOverlay(screen)
@@ -195,34 +247,24 @@ local function closeOverlay()
   end
 end
 
-local function ownerQuietFor()
-  return hs.timer.secondsSinceEpoch() - ownerAt
-end
-
-local function stopWatcherIfIdle()
-  if liveSessions() > 0 then return end
-  if lingerTimer then lingerTimer:stop() end
-  lingerTimer = hs.timer.doAfter(LINGER, closeOverlay)
-  if watcherTimer then watcherTimer:stop() end
-  watcherTimer = hs.timer.doAfter(COOLOFF, function()
-    if liveSessions() == 0 then
-      if watcher then watcher:stop() watcher = nil end
-      if sweeper then sweeper:stop() sweeper = nil end
-    end
-  end)
-end
-
 local function latch(reason)
-  ownerAt = hs.timer.secondsSinceEpoch()
+  ownerAt = now()
   for _, s in pairs(sessions) do
     if not s.takeover then s.takeover = reason end
   end
   if liveSessions() > 0 then caption("stopped: " .. reason, true) end
 end
 
-local function startWatcher()
-  if watcherTimer then watcherTimer:stop() watcherTimer = nil end
-  if watcher then return end
+local function watcherLive()
+  return watcher ~= nil and watcher:isEnabled()
+end
+
+local function armWatcher()
+  if watcherLive() then return end
+  if watcher then
+    watcher:start()
+    if watcher:isEnabled() then return end
+  end
   watcher = hs.eventtap.new({
     types.mouseMoved, types.leftMouseDown, types.rightMouseDown, types.leftMouseDragged,
     types.keyDown, types.scrollWheel,
@@ -232,9 +274,7 @@ local function startWatcher()
     if t == types.mouseMoved or t == types.leftMouseDragged then
       local p = hs.mouse.absolutePosition()
       local dx, dy = p.x - agentCursor.x, p.y - agentCursor.y
-      if dx * dx + dy * dy > TOLERANCE * TOLERANCE then
-        latch("the owner moved the mouse")
-      end
+      if dx * dx + dy * dy > TOLERANCE * TOLERANCE then latch("the owner moved the mouse") end
     elseif t == types.keyDown then
       latch("the owner pressed a key")
     else
@@ -250,27 +290,31 @@ local function endSession(id, why)
   if not s then return end
   sessions[id] = nil
   if s.takeover then caption("stopped: " .. s.takeover, true) elseif why then caption(why) end
-  stopWatcherIfIdle()
+  if liveSessions() == 0 then
+    if lingerTimer then lingerTimer:stop() end
+    lingerTimer = hs.timer.doAfter(LINGER, closeOverlay)
+  end
 end
 
 local function sweep()
-  local now = hs.timer.secondsSinceEpoch()
+  local t = now()
   for id, s in pairs(sessions) do
-    if now - s.seen > SESSION_IDLE then endSession(id, "idle") end
+    if t - s.seen > SESSION_IDLE then endSession(id, "idle") end
   end
   for id, j in pairs(jobs) do
-    if now - j.started > 60 then jobs[id] = nil end
+    if t - j.started > JOB_TTL then jobs[id] = nil end
   end
 end
 
-local function startSweeper()
-  if not sweeper then sweeper = hs.timer.doEvery(5, sweep) end
+local function guard()
+  armWatcher()
+  sweep()
 end
 
 local function session(req)
   local s = req.session and sessions[req.session]
   if not s then error("no session " .. tostring(req.session) .. "; send hello first") end
-  s.seen = hs.timer.secondsSinceEpoch()
+  s.seen = now()
   return s
 end
 
@@ -286,8 +330,9 @@ end
 local function windowInfo(screen, w)
   if not w then return nil end
   local app = w:application()
+  local id = w:id()
   return {
-    address = tostring(w:id()),
+    address = id and tostring(id) or nil,
     class = app and app:name() or "",
     bundle = app and app:bundleID() or "",
     pid = app and app:pid() or 0,
@@ -329,37 +374,54 @@ local LABEL_BORROWERS = {
   AXSlider = true, AXTextField = true, AXImage = true, AXMenuButton = true,
 }
 
-local function lendLabels(nodes)
+local function lendLabels(nodes, byId)
   local text = {}
   for _, n in ipairs(nodes) do
     if n.role == "AXStaticText" and n.label ~= "" and not text[n.parent] then text[n.parent] = n.label end
   end
   for _, n in ipairs(nodes) do
-    local parent = nodes[n.parent]
+    local parent = byId[n.parent]
     if n.label == "" and LABEL_BORROWERS[n.role] and parent and LABEL_HOLDERS[parent.role] then
       n.label = parent.label ~= "" and parent.label or text[parent.id] or ""
     end
   end
 end
 
+local function keepRefs(found, subroles, base)
+  treeBases[#treeBases + 1] = base
+  while #treeBases > 2 do table.remove(treeBases, 1) end
+  local oldest = treeBases[1]
+  for id in pairs(refs) do
+    if id <= oldest then refs[id] = nil refSubroles[id] = nil end
+  end
+  for id, el in pairs(found) do refs[id] = el refSubroles[id] = subroles[id] end
+end
+
+local function newRef(el, subrole)
+  refBase = refBase + 1
+  refs[refBase] = el
+  refSubroles[refBase] = subrole
+  return refBase
+end
+
 local function walkTree(s, root, done)
-  local screen = s.screen
-  local sf = screen:fullFrame()
-  local nodes, found = {}, {}
+  local sf = s.screen:fullFrame()
+  local nodes, byId, found, subroles = {}, {}, {}, {}
+  local base = refBase
   local queue = { { root, 0 } }
   local head = 1
-  local started = hs.timer.secondsSinceEpoch()
+  local started = now()
   local sliceStart = started
   local capped = false
   while head <= #queue do
-    local now = hs.timer.secondsSinceEpoch()
-    if #nodes >= TREE_NODE_CAP or now - started > TREE_TIME_CAP then
+    local t = now()
+    if #nodes >= TREE_NODE_CAP or t - started > TREE_TIME_CAP then
       capped = true
       break
     end
-    if now - sliceStart > TREE_SLICE then
+    if t - sliceStart > TREE_SLICE then
       hs.coroutineApplicationYield()
-      sliceStart = hs.timer.secondsSinceEpoch()
+      sliceStart = now()
     end
     local el, parent = queue[head][1], queue[head][2]
     head = head + 1
@@ -379,15 +441,18 @@ local function walkTree(s, root, done)
     if not okActions or type(actions) ~= "table" then actions = {} end
     local press = false
     for _, a in ipairs(actions) do if a == "AXPress" then press = true break end end
-    local id = #nodes + 1
+    refBase = refBase + 1
+    local id = refBase
     found[id] = el
+    subroles[id] = subrole
+    local secure = subrole == "AXSecureTextField"
     local node = {
-      id = id, parent = parent, role = role, label = axLabel(title, desc, value), frame = frame,
-      press = press,
+      id = id, parent = parent, role = role, label = secure and (title or desc or "") or axLabel(title, desc, value),
+      frame = frame, press = press,
     }
     if subrole then node.subrole = subrole end
     if role == "AXTextField" or role == "AXTextArea" or role == "AXComboBox" or role == "AXSearchField" then
-      if subrole ~= "AXSecureTextField" and value then node.value = string.sub(value, 1, VALUE_CHARS) end
+      if not secure and value then node.value = string.sub(value, 1, VALUE_CHARS) end
       local ph = axString(el:attributeValue("AXPlaceholderValue"))
       if ph then node.placeholder = ph end
     end
@@ -395,7 +460,8 @@ local function walkTree(s, root, done)
       node.checked = rawValue ~= 0
     end
     if el:attributeValue("AXFocused") == true then node.focused = true end
-    nodes[id] = node
+    nodes[#nodes + 1] = node
+    byId[id] = node
     if role ~= "AXMenu" and not offScreen(frame, sf.w, sf.h) then
       local kids = el:attributeValue("AXChildren")
       if type(kids) == "table" then
@@ -403,8 +469,8 @@ local function walkTree(s, root, done)
       end
     end
   end
-  lendLabels(nodes)
-  done(nodes, found, capped, hs.timer.secondsSinceEpoch() - started)
+  lendLabels(nodes, byId)
+  done(nodes, found, subroles, base, capped, now() - started)
 end
 
 local function captureTo(s, path, format, logical)
@@ -419,8 +485,12 @@ local function captureTo(s, path, format, logical)
 end
 
 local function refuseInput(s)
+  if not watcherLive() then
+    armWatcher()
+    error("refused: the takeover watch was not running; it is armed again, retry")
+  end
   if s.takeover then error("refused: " .. s.takeover) end
-  local quiet = ownerQuietFor()
+  local quiet = now() - ownerAt
   if quiet < COOLOFF then
     error(string.format("refused: the owner used the Mac %.0fs ago (input resumes after %ds without them)", quiet, COOLOFF))
   end
@@ -428,17 +498,30 @@ local function refuseInput(s)
   if screenLocked() then error("refused: the screen is locked") end
 end
 
-local function afterInput(s)
-  s.cursor = hs.mouse.absolutePosition()
-  agentCursor = s.cursor
+local function refuseSecure()
+  if hs.eventtap.isSecureInputEnabled() then
+    error("refused: secure input is on (a password field has the keyboard, and it is the owner's)")
+  end
+end
+
+local function aimed(s, x, y)
+  agentCursor = toGlobal(s.screen, x, y)
+  s.cursor = agentCursor
 end
 
 local function mouseEvent(kind, point)
   return hs.eventtap.event.newMouseEvent(kind, point)
 end
 
+local function number(v, name)
+  local n = tonumber(v)
+  if not n then error(name .. " must be a number") end
+  return n
+end
+
 local function click(s, x, y, button, count)
   local p = toGlobal(s.screen, x, y)
+  aimed(s, x, y)
   post(mouseEvent(types.mouseMoved, p))
   local down, up = types.leftMouseDown, types.leftMouseUp
   if button == "right" then down, up = types.rightMouseDown, types.rightMouseUp end
@@ -454,12 +537,13 @@ local function click(s, x, y, button, count)
   ripple(s.screen, x, y)
 end
 
+local PRINTABLE_ALONE = "^.$"
+
 local function key(s, combo)
-  local mods, k = normalizeCombo(combo)
-  local bound = s.binds[comboKey(mods, k)]
-  if bound then error("refused " .. combo .. ": an AeroSpace bind (" .. bound .. ")") end
-  local names = { enter = "return", esc = "escape", backspace = "delete", del = "forwarddelete" }
-  k = names[k] or k
+  local mods, k = parseCombo(combo, "+")
+  local bound = bindsCache[comboKey(mods, k)]
+  if bound then error("refused: " .. combo .. " is an AeroSpace bind (" .. bound .. ")") end
+  if #mods == 0 and string.match(k, PRINTABLE_ALONE) then refuseSecure() end
   if not hs.keycodes.map[k] then error("no key named " .. k) end
   local d = hs.eventtap.event.newKeyEvent(mods, k, true)
   local u = hs.eventtap.event.newKeyEvent(mods, k, false)
@@ -468,59 +552,58 @@ local function key(s, combo)
   post(u)
 end
 
-local function typeText(s, text)
-  if hs.eventtap.isSecureInputEnabled() then
-    error("refused: secure input is on (a password field has the keyboard)")
+local function typeChar(s, ch)
+  if ch == "\n" then
+    key(s, "return")
+    return
   end
-  for _, code in utf8.codes(text) do
-    if s.takeover then error("refused: " .. s.takeover) end
-    local ch = utf8.char(code)
-    if ch == "\n" then
-      key(s, "return")
-    else
-      local d = hs.eventtap.event.newKeyEvent({}, "a", true)
-      local u = hs.eventtap.event.newKeyEvent({}, "a", false)
-      d:setUnicodeString(ch)
-      u:setUnicodeString(ch)
-      post(d)
-      post(u)
-      hs.timer.usleep(4000)
-    end
-  end
+  local d = hs.eventtap.event.newKeyEvent({}, "a", true)
+  local u = hs.eventtap.event.newKeyEvent({}, "a", false)
+  d:setUnicodeString(ch)
+  u:setUnicodeString(ch)
+  post(d)
+  post(u)
+  hs.timer.usleep(3000)
 end
 
-local function scroll(s, req)
-  if req.x and req.y then post(mouseEvent(types.mouseMoved, toGlobal(s.screen, req.x, req.y))) end
-  local lines = req.lines and math.floor(req.lines) or -math.floor(req.notches or 0) * 3
-  post(hs.eventtap.event.newScrollEvent({ 0, lines }, {}, "line"))
+local function startJob(work)
+  local job = newId("j")
+  jobs[job] = { started = now() }
+  coroutine.wrap(function()
+    local ok, result = pcall(work)
+    if not jobs[job] then return end
+    if ok then
+      result = result or {}
+      result.ok = true
+      jobs[job].result = result
+    else
+      jobs[job].result = { ok = false, error = (tostring(result):gsub("^.-:%d+: ", "")) }
+    end
+  end)()
+  return { pending = job }
 end
 
 local ops = {}
 
 function ops.hello(req)
   ensureStateDir()
+  armWatcher()
+  refreshBinds()
   local screen = screenNamed(req.monitor)
   if not screen then error("no monitor " .. tostring(req.monitor)) end
   local id = newId("s")
-  sessions[id] = {
-    id = id, screen = screen, seen = hs.timer.secondsSinceEpoch(), binds = loadBinds(),
-    cursor = hs.mouse.absolutePosition(), client = req.client or "",
-  }
+  sessions[id] = { id = id, screen = screen, seen = now(), cursor = hs.mouse.absolutePosition(), client = req.client or "" }
   if lingerTimer then lingerTimer:stop() lingerTimer = nil end
-  agentCursor = hs.mouse.absolutePosition()
   if not req.quiet then
     if overlay and overlay.screen:id() ~= screen:id() then overlay.canvas:delete() overlay = nil end
     if not overlay then overlay = drawOverlay(screen) end
     caption(req.client and (req.client .. " is driving") or "driving")
   end
-  startWatcher()
-  startSweeper()
-  local n = 0
-  for _ in pairs(sessions[id].binds) do n = n + 1 end
   return {
     session = id, monitor = monitorOf(screen), a11y = hs.accessibilityState(false),
     screen_recording = hs.screenRecordingState(false), locked = screenLocked(),
-    stop_file = exists(STOP_FILE), binds = n, version = M.VERSION, platform = "macos",
+    stop_file = exists(STOP_FILE), binds = bindCount(), watching = watcherLive(),
+    version = M.VERSION, platform = "macos",
   }
 end
 
@@ -535,8 +618,8 @@ function ops.state(req)
   local x, y = toLocal(s.screen, p.x, p.y)
   return {
     window = windowInfo(s.screen, frontWindow()), cursor = { x, y }, takeover = s.takeover,
-    stop_file = exists(STOP_FILE), locked = screenLocked(),
-    secure_input = hs.eventtap.isSecureInputEnabled(),
+    stop_file = exists(STOP_FILE), locked = screenLocked(), owner_quiet = now() - ownerAt,
+    secure_input = hs.eventtap.isSecureInputEnabled(), watching = watcherLive(),
   }
 end
 
@@ -545,12 +628,13 @@ function ops.screenshot(req)
   local format = req.format == "jpeg" and "jpeg" or "png"
   local path = req.path or (STATE_DIR .. "/" .. newId("shot") .. "." .. (format == "jpeg" and "jpg" or "png"))
   local job = newId("j")
-  jobs[job] = { started = hs.timer.secondsSinceEpoch() }
+  jobs[job] = { started = now() }
   local shown = overlay
   if shown then shown.canvas:hide() end
   hs.timer.doAfter(shown and CAPTURE_SETTLE or 0, function()
     local ok, w, h = pcall(captureTo, s, path, format, req.logical)
     if shown and overlay == shown then shown.canvas:show() end
+    if not jobs[job] then return end
     if ok then
       jobs[job].result = { ok = true, path = path, width = w, height = h, format = format }
     else
@@ -565,7 +649,7 @@ function ops.tree(req)
   local target
   if req.address then
     local w = hs.window.get(tonumber(req.address))
-    if not w then error("no window " .. req.address) end
+    if not w then error("no window " .. tostring(req.address)) end
     target = w:application()
   else
     local w = frontWindow()
@@ -577,25 +661,24 @@ function ops.tree(req)
   if root:attributeValue("AXManualAccessibility") ~= true then
     pcall(root.setAttributeValue, root, "AXManualAccessibility", true)
   end
-  local job = newId("j")
-  jobs[job] = { started = hs.timer.secondsSinceEpoch() }
-  coroutine.wrap(function()
-    local ok, err = pcall(walkTree, s, root, function(nodes, found, capped, seconds)
-      refs = found
-      jobs[job].result = {
-        ok = true, app = target:name(), bundle = target:bundleID(), pid = target:pid(),
+  local result
+  local job = startJob(function()
+    walkTree(s, root, function(nodes, found, subroles, base, capped, seconds)
+      keepRefs(found, subroles, base)
+      result = {
+        app = target:name(), bundle = target:bundleID(), pid = target:pid(),
         nodes = nodes, capped = capped, seconds = seconds,
       }
     end)
-    if not ok then jobs[job].result = { ok = false, error = tostring(err) } end
-  end)()
-  return { pending = job }
+    return result
+  end)
+  return job
 end
 
 function ops.focused(req)
   local s = session(req)
   local el = hs.axuielement.systemWideElement():attributeValue("AXFocusedUIElement")
-  if not el then return { field = nil } end
+  if not el then return {} end
   local pos, size = el:attributeValue("AXPosition"), el:attributeValue("AXSize")
   local frame = nil
   if type(pos) == "table" and type(size) == "table" then
@@ -604,11 +687,9 @@ function ops.focused(req)
   end
   local subrole = axString(el:attributeValue("AXSubrole"))
   local value = subrole ~= "AXSecureTextField" and axString(el:attributeValue("AXValue")) or nil
-  local id = #refs + 1
-  refs[id] = el
   return {
     field = {
-      id = id, role = axString(el:attributeValue("AXRole")) or "", subrole = subrole,
+      id = newRef(el, subrole), role = axString(el:attributeValue("AXRole")) or "", subrole = subrole,
       label = axLabel(axString(el:attributeValue("AXTitle")), axString(el:attributeValue("AXDescription")), nil),
       placeholder = axString(el:attributeValue("AXPlaceholderValue")) or "",
       value = value and string.sub(value, 1, VALUE_CHARS) or "", frame = frame,
@@ -616,46 +697,56 @@ function ops.focused(req)
   }
 end
 
-local function ref(s, req)
-  local el = refs[tonumber(req.id)]
-  if not el then error("no element " .. tostring(req.id) .. " in the last tree") end
-  return el
+local function ref(req)
+  local id = tonumber(req.id)
+  local el = id and refs[id]
+  if not el then error("no element " .. tostring(req.id) .. " in the last two trees; read the tree again") end
+  return el, refSubroles[id]
 end
 
 function ops.ax_press(req)
   local s = session(req)
   refuseInput(s)
-  local ok = pcall(function() return ref(s, req):performAction("AXPress") end)
-  afterInput(s)
-  return { done = ok }
+  local el = ref(req)
+  local ok, err = el:performAction("AXPress")
+  agentCursor = hs.mouse.absolutePosition()
+  return { done = ok ~= nil and ok ~= false and err == nil }
 end
 
 function ops.ax_focus(req)
   local s = session(req)
   refuseInput(s)
-  local ok = pcall(function() return ref(s, req):setAttributeValue("AXFocused", true) end)
-  return { done = ok }
+  local el = ref(req)
+  local ok, err = el:setAttributeValue("AXFocused", true)
+  return { done = ok ~= nil and ok ~= false and err == nil }
 end
 
 function ops.ax_set_value(req)
   local s = session(req)
   refuseInput(s)
-  local ok = pcall(function() return ref(s, req):setAttributeValue("AXValue", req.text) end)
-  return { done = ok }
+  refuseSecure()
+  local el, subrole = ref(req)
+  if subrole == "AXSecureTextField" then error("refused: that is a password field, and it is the owner's") end
+  if type(req.text) ~= "string" then error("text must be a string") end
+  local ok, err = el:setAttributeValue("AXValue", req.text)
+  return { done = ok ~= nil and ok ~= false and err == nil }
 end
 
 function ops.ax_value(req)
-  local s = session(req)
-  local v = ref(s, req):attributeValue("AXValue")
-  return { value = axString(v) }
+  session(req)
+  local el, subrole = ref(req)
+  if subrole == "AXSecureTextField" then return {} end
+  return { value = axString(el:attributeValue("AXValue")) }
 end
 
 function ops.find_window(req)
   local s = session(req)
+  if type(req.class) ~= "string" or req.class == "" then error("class must name an app") end
   local app = hs.application.get(req.class) or hs.application.find(req.class, true)
-  if type(app) ~= "userdata" then return { address = nil } end
+  if type(app) ~= "userdata" then return {} end
   local w = app:mainWindow() or app:focusedWindow()
-  return { address = w and tostring(w:id()) or nil, window = windowInfo(s.screen, w) }
+  local info = windowInfo(s.screen, w)
+  return { address = info and info.address or nil, window = info }
 end
 
 function ops.windows(req)
@@ -668,24 +759,30 @@ end
 function ops.click(req)
   local s = session(req)
   refuseInput(s)
-  click(s, req.x, req.y, req.button or "left", math.max(1, math.floor(req.count or 1)))
-  afterInput(s)
+  local count = math.min(MAX_CLICKS, math.max(1, math.floor(tonumber(req.count) or 1)))
+  click(s, number(req.x, "x"), number(req.y, "y"), req.button == "right" and "right" or "left", count)
   return {}
 end
 
 function ops.move(req)
   local s = session(req)
   refuseInput(s)
-  post(mouseEvent(types.mouseMoved, toGlobal(s.screen, req.x, req.y)))
-  afterInput(s)
+  local x, y = number(req.x, "x"), number(req.y, "y")
+  aimed(s, x, y)
+  post(mouseEvent(types.mouseMoved, toGlobal(s.screen, x, y)))
   return {}
 end
 
 function ops.scroll(req)
   local s = session(req)
   refuseInput(s)
-  scroll(s, req)
-  afterInput(s)
+  if req.x and req.y then
+    local x, y = number(req.x, "x"), number(req.y, "y")
+    aimed(s, x, y)
+    post(mouseEvent(types.mouseMoved, toGlobal(s.screen, x, y)))
+  end
+  local lines = req.lines and math.floor(number(req.lines, "lines")) or -math.floor(tonumber(req.notches) or 0) * 3
+  post(hs.eventtap.event.newScrollEvent({ 0, lines }, {}, "line"))
   return {}
 end
 
@@ -698,9 +795,25 @@ end
 
 function ops.type(req)
   local s = session(req)
+  local text = req.text
+  if type(text) ~= "string" then error("text must be a string") end
+  if utf8.len(text) == nil then error("text is not valid UTF-8") end
+  if utf8.len(text) > TYPE_MAX then error("text is over " .. TYPE_MAX .. " characters") end
   refuseInput(s)
-  typeText(s, req.text or "")
-  return {}
+  refuseSecure()
+  return startJob(function()
+    local n = 0
+    for _, code in utf8.codes(text) do
+      if n % TYPE_CHUNK == 0 then
+        if n > 0 then hs.coroutineApplicationYield() end
+        refuseInput(s)
+        refuseSecure()
+      end
+      typeChar(s, utf8.char(code))
+      n = n + 1
+    end
+    return { typed = n }
+  end)
 end
 
 function ops.bring(req)
@@ -709,7 +822,7 @@ function ops.bring(req)
   local w = hs.window.get(tonumber(req.address))
   if not w then error("no window " .. tostring(req.address)) end
   w:focus()
-  afterInput(s)
+  agentCursor = hs.mouse.absolutePosition()
   return {}
 end
 ops.focus = ops.bring
@@ -717,11 +830,15 @@ ops.focus = ops.bring
 function ops.launch(req)
   local s = session(req)
   refuseInput(s)
+  if type(req.app) ~= "string" or req.app == "" or string.sub(req.app, 1, 1) == "-" then error("app must name an application") end
   local args = { "-a", req.app }
-  if req.url then args[#args + 1] = req.url end
-  if req.args and #req.args > 0 then
+  if req.url ~= nil then
+    if type(req.url) ~= "string" or string.sub(req.url, 1, 1) == "-" then error("url must not start with -") end
+    args[#args + 1] = req.url
+  end
+  if type(req.args) == "table" and #req.args > 0 then
     args[#args + 1] = "--args"
-    for _, a in ipairs(req.args) do args[#args + 1] = a end
+    for _, a in ipairs(req.args) do args[#args + 1] = tostring(a) end
   end
   hs.task.new("/usr/bin/open", nil, args):start()
   return {}
@@ -739,51 +856,74 @@ function ops.result(req)
 end
 
 function ops.doctor()
-  local out, ok = hs.execute("command -v aerospace", true)
+  refreshBinds()
   return {
     version = M.VERSION, hammerspoon = hs.processInfo.version,
     a11y = hs.accessibilityState(false), screen_recording = hs.screenRecordingState(false),
     locked = screenLocked(), stop_file = exists(STOP_FILE), sessions = liveSessions(),
-    screens = hs.fnutils.map(hs.screen.allScreens(), monitorOf),
-    aerospace = ok and (out:gsub("%s+$", "")) or nil,
-    secure_input = hs.eventtap.isSecureInputEnabled(),
+    screens = hs.fnutils.map(hs.screen.allScreens(), monitorOf), binds = bindCount(),
+    watching = watcherLive(), secure_input = hs.eventtap.isSecureInputEnabled(),
   }
 end
 
 local CAPTIONS = {
-  click = function(r) return string.format("click %d, %d", r.x or 0, r.y or 0) end,
-  move = function(r) return string.format("move to %d, %d", r.x or 0, r.y or 0) end,
+  click = function(r) return string.format("click %.0f, %.0f", tonumber(r.x) or 0, tonumber(r.y) or 0) end,
+  move = function(r) return string.format("move to %.0f, %.0f", tonumber(r.x) or 0, tonumber(r.y) or 0) end,
   key = function(r) return "key " .. tostring(r.combo) end,
-  type = function(r) return string.format("type %d characters", utf8.len(r.text or "") or 0) end,
+  type = function(r) return string.format("type %d characters", type(r.text) == "string" and (utf8.len(r.text) or 0) or 0) end,
   scroll = function(r) return "scroll " .. tostring(r.notches or r.lines) end,
   launch = function(r) return "open " .. tostring(r.app) end,
   ax_press = function() return "press" end,
   ax_set_value = function() return "set a value" end,
 }
 
+local function encode(reply)
+  local ok, text = pcall(json.encode, reply)
+  if ok then return text end
+  return '{"ok":false,"error":"the reply could not be encoded as JSON"}'
+end
+
 function M.call(body)
-  sweep()
   local okDecode, req = pcall(json.decode, body)
   if not okDecode or type(req) ~= "table" then
-    return json.encode({ ok = false, error = "the request is not JSON" })
+    return encode({ ok = false, error = "the request is not JSON" })
   end
   local op = ops[req.op or ""]
-  if not op then return json.encode({ ok = false, error = "no op " .. tostring(req.op) }) end
-  local s = req.session and sessions[req.session]
-  if s and overlay and CAPTIONS[req.op] and not s.takeover then
-    caption(req.caption or CAPTIONS[req.op](req))
-  end
-  local ok, reply = pcall(op, req)
+  if not op then return encode({ ok = false, error = "no op " .. tostring(req.op) }) end
+  local ok, reply = pcall(function()
+    guard()
+    local s = req.session and sessions[req.session]
+    if s and overlay and CAPTIONS[req.op] and not s.takeover then
+      caption(type(req.caption) == "string" and req.caption or CAPTIONS[req.op](req))
+    end
+    return op(req)
+  end)
   if not ok then
-    local msg = tostring(reply):gsub("^.-:%d+: ", "")
-    return json.encode({ ok = false, error = msg })
+    return encode({ ok = false, error = (tostring(reply):gsub("^.-:%d+: ", "")) })
   end
   reply = reply or {}
   reply.ok = true
-  return json.encode(reply)
+  return encode(reply)
+end
+
+function M.start()
+  hs.axuielement.systemWideElement():setTimeout(AX_TIMEOUT)
+  armWatcher()
+  refreshBinds()
+  if guardTimer then guardTimer:stop() end
+  guardTimer = hs.timer.doEvery(2, guard)
+end
+
+function M.stop()
+  if guardTimer then guardTimer:stop() guardTimer = nil end
+  if watcher then watcher:stop() watcher = nil end
+  for id in pairs(sessions) do endSession(id) end
+  closeOverlay()
 end
 
 M.stopFile = STOP_FILE
 M.stateDir = STATE_DIR
+
+M.start()
 
 return M
