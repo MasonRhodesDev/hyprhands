@@ -163,13 +163,15 @@ machands stop | resume            refuse all input until resume
 ```
 
 Coordinates are logical points of the driven screen. The tree comes back as a flat list of AX
-nodes with ids that `press` (AXPress) and the `ax_*` requests act on. While a session drives,
-the screen gets a tape frame and a caption, hidden for every capture. Once the owner's own mouse
-or keyboard events arrive (machands tags its own), the session in flight is refused for good and
-every later call is refused until 10 seconds pass without them. Input is also refused while the
-stop file exists,
-while the screen is locked, and for combos bound in AeroSpace. Typing is refused while macOS
-secure input is on, so a password or Touch ID prompt is always the owner's.
+nodes with ids that `press` (AXPress) and the `ax_*` requests act on, valid for the last two trees.
+While a session drives, the screen gets a tape frame and a caption, hidden for every capture.
+
+machands watches the owner's own mouse and keyboard events all the time (it tags its own). One
+latches the session in flight for good, and refuses every other call until 5 seconds pass
+without the owner. Input is also refused while the stop file exists, while the screen is locked,
+for combos bound in AeroSpace, and when the takeover watch is not running. Typing, bare keys and
+setting a value are refused while macOS secure input is on, and password fields are never read
+or written, so a password or Touch ID prompt is always the owner's.
 
 ## The demos
 

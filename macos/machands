@@ -99,11 +99,21 @@ def call(req):
 
 class Session:
     def __init__(self, client, monitor=None, quiet=False):
-        self.hello = call({"op": "hello", "client": client, "monitor": monitor, "quiet": quiet})
+        self.client, self.monitor, self.quiet = client, monitor, quiet
+        self.start()
+
+    def start(self):
+        self.hello = call({"op": "hello", "client": self.client, "monitor": self.monitor, "quiet": self.quiet})
         self.id = self.hello["session"]
 
     def __call__(self, op, **args):
-        return call(dict(args, op=op, session=self.id))
+        try:
+            return call(dict(args, op=op, session=self.id))
+        except HandsError as e:
+            if not str(e).startswith("no session "):
+                raise
+            self.start()
+            return call(dict(args, op=op, session=self.id))
 
     def close(self):
         try:
@@ -222,7 +232,7 @@ def serve(monitor):
                     continue
                 if session is None:
                     session = Session("jev", monitor)
-                args = {k: v for k, v in req.items() if k != "op"}
+                args = {k: v for k, v in req.items() if k not in ("op", "session", "path")}
                 if op == "screenshot":
                     args.setdefault("format", "jpeg")
                     reply = session("screenshot", **args)
@@ -230,8 +240,8 @@ def serve(monitor):
                     write_frame(stdout, dict(reply, ok=True), blob)
                 else:
                     write_frame(stdout, dict(session(op, **args), ok=True))
-            except HandsError as e:
-                write_frame(stdout, {"ok": False, "error": str(e)})
+            except Exception as e:
+                write_frame(stdout, {"ok": False, "error": str(e) or type(e).__name__})
     finally:
         if session is not None:
             session.close()
@@ -360,7 +370,7 @@ def mcp():
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "machands", "version": "0.1.0"},
-                "instructions": "Computer use on this Mac through Hammerspoon. Coordinates are screen points; the screenshot tool returns an image whose pixels are points. Prefer tree plus press for controls, screenshot plus click otherwise. When the owner uses the mouse or keyboard during or just after a call, input is refused until 10 seconds pass without them; wait and retry rather than working around it.",
+                "instructions": "Computer use on this Mac through Hammerspoon. Coordinates are screen points; the screenshot tool returns an image whose pixels are points. Prefer tree plus press for controls, screenshot plus click otherwise. When the owner uses the mouse or keyboard, input is refused until 5 seconds pass without them; wait and retry rather than working around it. Password fields and secure input are always the owner's.",
             }})
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": mid, "result": {}})
@@ -371,7 +381,7 @@ def mcp():
             try:
                 content = run_tool(params.get("name", ""), params.get("arguments") or {})
                 send({"jsonrpc": "2.0", "id": mid, "result": {"content": content}})
-            except (HandsError, KeyError) as e:
+            except Exception as e:
                 send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "error: %s" % e}], "isError": True}})
         else:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no method " + str(method)}})
