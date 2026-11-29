@@ -20,6 +20,7 @@ local VALUE_CHARS = 2000
 local LABEL_VALUE_CHARS = 120
 local TOLERANCE = 64
 local COOLOFF = 10
+local CAPTURE_SETTLE = 0.06
 
 local sessions = {}
 local refs = {}
@@ -406,20 +407,15 @@ local function walkTree(s, root, done)
   done(nodes, found, capped, hs.timer.secondsSinceEpoch() - started)
 end
 
-local function snapshotTo(s, path, format, logical)
-  local hidden = overlay ~= nil
-  if hidden then overlay.canvas:hide() end
+local function captureTo(s, path, format, logical)
   local img = s.screen:snapshot()
-  if hidden then overlay.canvas:show() end
   if not img then error("the screen could not be captured (Screen Recording off, or the display asleep)") end
-  if logical then
-    local f = s.screen:fullFrame()
-    img = img:setSize({ w = f.w, h = f.h }, true)
-  end
-  local ok = img:saveToFile(path, false, format)
-  if not ok then error("could not write " .. path) end
-  local size = img:size()
-  return size.w, size.h
+  local f = s.screen:fullFrame()
+  local scale = logical and 1 or ((s.screen:currentMode() or {}).scale or 1)
+  local w, h = math.floor(f.w * scale + 0.5), math.floor(f.h * scale + 0.5)
+  if logical then img = img:bitmapRepresentation({ w = w, h = h }) end
+  if not img:saveToFile(path, true, format) then error("could not write " .. path) end
+  return w, h
 end
 
 local function refuseInput(s)
@@ -548,8 +544,20 @@ function ops.screenshot(req)
   local s = session(req)
   local format = req.format == "jpeg" and "jpeg" or "png"
   local path = req.path or (STATE_DIR .. "/" .. newId("shot") .. "." .. (format == "jpeg" and "jpg" or "png"))
-  local w, h = snapshotTo(s, path, format, req.logical)
-  return { path = path, width = w, height = h, format = format }
+  local job = newId("j")
+  jobs[job] = { started = hs.timer.secondsSinceEpoch() }
+  local shown = overlay
+  if shown then shown.canvas:hide() end
+  hs.timer.doAfter(shown and CAPTURE_SETTLE or 0, function()
+    local ok, w, h = pcall(captureTo, s, path, format, req.logical)
+    if shown and overlay == shown then shown.canvas:show() end
+    if ok then
+      jobs[job].result = { ok = true, path = path, width = w, height = h, format = format }
+    else
+      jobs[job].result = { ok = false, error = tostring(w) }
+    end
+  end)
+  return { pending = job }
 end
 
 function ops.tree(req)
