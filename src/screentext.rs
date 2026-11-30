@@ -55,6 +55,8 @@ const COVER_ROLES: [&str; 9] = [
 const VIEWPORT_ROLES: [&str; 2] = ["document-web", "document-frame"];
 /// Share of a text box a control must cover to hide it.
 const MIN_COVER: f64 = 0.5;
+const CANVAS_ROLES: [&str; 2] = ["canvas", "embedded"];
+const MIN_CANVAS_SHARE: f64 = 0.25;
 
 /// x1, y1, x2, y2.
 type Box = [f64; 4];
@@ -135,10 +137,11 @@ pub fn read(tree: &Tree, scale: f64, display_w: f64, display_h: f64) -> ScreenTe
         display_h,
         path: vec![],
         found: vec![],
-        page_controls: 0,
+        page_controls: vec![],
+        page_canvas: false,
     };
     walk.visit(app, display, false);
-    let lines = walk
+    let lines: Vec<Line> = walk
         .found
         .into_iter()
         .filter(|f| {
@@ -153,9 +156,17 @@ pub fn read(tree: &Tree, scale: f64, display_w: f64, display_h: f64) -> ScreenTe
             bounds: f.bounds.map(|v| v * scale),
         })
         .collect();
+    let page_controls = match walk.page_canvas {
+        true => 0,
+        false => walk
+            .page_controls
+            .iter()
+            .filter(|name| !lines.iter().any(|l| &l.text == *name))
+            .count(),
+    };
     ScreenText {
         lines,
-        page_controls: walk.page_controls,
+        page_controls,
     }
 }
 
@@ -164,13 +175,22 @@ fn readable(text: &str) -> bool {
     text.chars().any(|c| c != '\u{FFFC}' && !c.is_whitespace())
 }
 
-fn page_control(n: &Node, view: Box, in_page: bool) -> bool {
-    in_page
+fn page_control(n: &Node, view: Box, in_page: bool) -> Option<String> {
+    (in_page
         && (COVER_ROLES.contains(&n.role.as_str()) || NEVER.contains(&n.role.as_str()))
         && readable(&n.name)
         && n.frame
             .and_then(|f| clip(to_box(f), view))
-            .is_some_and(|b| (b[2] - b[0]).min(b[3] - b[1]) >= MIN_SIDE)
+            .is_some_and(|b| (b[2] - b[0]).min(b[3] - b[1]) >= MIN_SIDE))
+    .then(|| collapse(&n.name))
+}
+
+fn page_canvas(n: &Node, view: Box, in_page: bool) -> bool {
+    in_page
+        && CANVAS_ROLES.contains(&n.role.as_str())
+        && n.frame
+            .and_then(|f| clip(to_box(f), view))
+            .is_some_and(|b| area(b) > MIN_CANVAS_SHARE * area(view))
 }
 
 struct Walk<'t> {
@@ -178,7 +198,8 @@ struct Walk<'t> {
     display_h: f64,
     path: Vec<usize>,
     found: Vec<Found>,
-    page_controls: usize,
+    page_controls: Vec<String>,
+    page_canvas: bool,
 }
 
 impl Walk<'_> {
@@ -187,7 +208,7 @@ impl Walk<'_> {
         let tree = self.tree;
         let n = &tree.nodes[id];
         if NEVER.contains(&n.role.as_str()) {
-            self.page_controls += usize::from(page_control(n, view, in_page));
+            self.page_controls.extend(page_control(n, view, in_page));
             return false;
         }
         if VIEWPORT_ROLES.contains(&n.role.as_str()) {
@@ -196,6 +217,7 @@ impl Walk<'_> {
                 view = clip(view, to_box(f)).unwrap_or(view);
             }
         }
+        self.page_canvas |= page_canvas(n, view, in_page);
         self.path.push(id);
         let mut below = false;
         for &kid in &n.children {
@@ -205,8 +227,8 @@ impl Walk<'_> {
         if below {
             return true;
         }
-        if page_control(n, view, in_page) {
-            self.page_controls += 1;
+        if let Some(name) = page_control(n, view, in_page) {
+            self.page_controls.push(name);
             return false;
         }
         let Some(frame) = n.frame.filter(|_| TEXT_ROLES.contains(&n.role.as_str())) else {
@@ -358,7 +380,7 @@ mod tests {
                 "Remember me",
                 Some([400.0, 345.0, 120.0, 20.0]),
             ),
-            node("push-button", "Sign in", Some([400.0, 380.0, 200.0, 36.0])),
+            node("push-button", "Continue", Some([400.0, 380.0, 200.0, 36.0])),
             node(
                 "link",
                 "Forgot password?",
@@ -369,6 +391,7 @@ mod tests {
                 "Create an account",
                 Some([400.0, 460.0, 120.0, 20.0]),
             ),
+            node("link", "Need help?", Some([400.0, 490.0, 120.0, 20.0])),
             node("link", "Privacy", Some([400.0, 860.0, 60.0, 20.0])),
         ]);
         t.nodes.push(node(
@@ -438,9 +461,56 @@ mod tests {
             .push(node("static", "Docs", Some([10.0, 600.0, 60.0, 20.0])));
         let words = t.nodes.len() - 1;
         t.nodes[link].children.push(words);
+        for kid in [
+            node("label", "Email", Some([10.0, 700.0, 100.0, 20.0])),
+            node("entry", "Email", Some([10.0, 730.0, 200.0, 30.0])),
+        ] {
+            t.nodes.push(kid);
+            let id = t.nodes.len() - 1;
+            t.nodes[2].children.push(id);
+        }
         let text = read(&t, 1.0, 1000.0, 1000.0);
         assert_eq!(text.page_controls, 0);
-        assert_eq!(text.lines.len(), 2);
+        assert_eq!(text.lines.len(), 3);
         assert_eq!(text.instead_of_ocr(), None);
+    }
+
+    fn canvas_page(canvas: [f64; 4]) -> Tree {
+        let mut kids = vec![
+            node("heading", "Untitled", Some([10.0, 110.0, 200.0, 30.0])),
+            node("canvas", "", Some(canvas)),
+        ];
+        for i in 0..10 {
+            kids.push(node(
+                "push-button",
+                &format!("Tool {i}"),
+                Some([f64::from(i) * 40.0, 150.0, 32.0, 32.0]),
+            ));
+        }
+        page(kids)
+    }
+
+    #[test]
+    fn a_big_canvas_in_the_page_keeps_ocr_despite_its_toolbar() {
+        let text = read(
+            &canvas_page([0.0, 200.0, 1000.0, 700.0]),
+            1.0,
+            1000.0,
+            1000.0,
+        );
+        assert_eq!(text.page_controls, 0);
+        assert_eq!(text.instead_of_ocr(), None);
+    }
+
+    #[test]
+    fn a_small_canvas_does_not_hide_the_page_controls() {
+        let text = read(
+            &canvas_page([600.0, 600.0, 200.0, 150.0]),
+            1.0,
+            1000.0,
+            1000.0,
+        );
+        assert_eq!(text.page_controls, 10);
+        assert!(text.instead_of_ocr().is_some());
     }
 }
