@@ -320,8 +320,8 @@ impl Server {
         };
         let walked = started.elapsed();
         let lines = (req["text"].as_bool().unwrap_or(false) && !tree.capped)
-            .then(|| screentext::lines(&tree, self.monitor.scale, self.monitor.width, self.monitor.height))
-            .filter(|l| l.len() >= screentext::MIN_LINES);
+            .then(|| screentext::read(&tree, self.monitor.scale, self.monitor.width, self.monitor.height))
+            .and_then(screentext::ScreenText::instead_of_ocr);
         Ok((
             json!({
                 "xml": tree.xml(), "nodes": tree.count, "capped": tree.capped, "no_app": tree.no_app,

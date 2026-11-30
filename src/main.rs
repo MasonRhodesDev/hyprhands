@@ -200,13 +200,13 @@ fn bench(args: &Args) -> Result<()> {
         let x = tree.xml();
         xml.push(t.elapsed().as_secs_f64() * 1e3);
         let t = Instant::now();
-        let l = screentext::lines(&tree, monitor.scale, monitor.width, monitor.height);
+        let l = screentext::read(&tree, monitor.scale, monitor.width, monitor.height);
         text.push(t.elapsed().as_secs_f64() * 1e3);
-        last = Some((tree.count, tree.capped, tree.no_app, x.len(), l.len()));
+        last = Some((tree.count, tree.capped, tree.no_app, x.len(), l.lines.len(), l.page_controls));
     }
-    if let Some((nodes, capped, no_app, bytes, lines)) = last {
+    if let Some((nodes, capped, no_app, bytes, lines, controls)) = last {
         println!(
-            "a11y tree of {} ({}): {nodes} nodes{}{}, XML {} KiB, {lines} text lines",
+            "a11y tree of {} ({}): {nodes} nodes{}{}, XML {} KiB, {lines} text lines, {controls} page controls",
             win["class"].as_str().unwrap_or("?"),
             win["title"].as_str().unwrap_or("?").chars().take(40).collect::<String>(),
             if capped { ", capped" } else { "" },
