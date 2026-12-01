@@ -522,7 +522,7 @@ fn describe(op: &str, req: &Value) -> String {
         }
         "key" => format!("key {}", req["combo"].as_str().unwrap_or_default()),
         "type" => {
-            let text: String = req["text"].as_str().unwrap_or_default().chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            let text: String = crate::redact::redact(req["text"].as_str().unwrap_or_default()).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
             format!("type \u{201c}{text}\u{201d}")
         }
         "focus" | "bring" => format!("{op} window {}", req["address"].as_str().unwrap_or_default()),
@@ -609,5 +609,6 @@ mod tests {
         assert_eq!(describe("scroll", &json!({"notches": -3})), "scroll up 3");
         assert_eq!(describe("type", &json!({"text": "hi\nthere"})), "type \u{201c}hi there\u{201d}");
         assert_eq!(describe("launch", &json!({"argv": ["chromium", "--x"]})), "launch chromium");
+        assert_eq!(describe("type", &json!({"text": "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z5A"})), "type \u{201c}[redacted]\u{201d}");
     }
 }

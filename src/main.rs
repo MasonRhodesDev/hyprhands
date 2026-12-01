@@ -16,6 +16,7 @@ mod cursor;
 mod notify;
 mod overlay;
 mod proto;
+mod redact;
 mod screentext;
 mod server;
 mod takeover;
