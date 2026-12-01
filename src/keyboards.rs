@@ -287,7 +287,7 @@ B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
     }
 
     fn seat() -> Mutex<Takeover> {
-        let mut t = Takeover::new(64.0);
+        let mut t = Takeover::new(64.0, None);
         t.baseline((500.0, 500.0));
         Mutex::new(t)
     }
