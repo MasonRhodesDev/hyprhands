@@ -28,8 +28,8 @@ person at the desk what it is doing.</sub>
 ![The agent is clicking in a calculator; the owner moves the mouse, and the tape turns red with the caption "stopped: owner took over"](assets/demo/takeover.webp)
 
 - **Grab the mouse and it stops.** If the pointer drifts more than 64 px from where hyprhands
-  left it, or focus moves to another monitor, the session latches stopped and refuses every
-  later input. `hyprhands stop` does the same from a terminal.
+  left it, a key is pressed on a keyboard hyprhands can read, or focus moves to another
+  monitor, the session latches stopped and refuses every later input. `hyprhands stop` does the same from a terminal.
 - **It is always obvious.** While a session drives a monitor you get a marching tape frame, a
   robot badge on your cursor, a ripple at every click, a caption saying what it is doing, and
   one desktop notification. All of it is click-through and disappears with the process.

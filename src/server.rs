@@ -11,6 +11,7 @@ use crate::a11y::{self, A11y};
 use crate::config::Config;
 use crate::cursor::RobotCursor;
 use crate::hypr::{self, EventHub, Instance, Monitor};
+use crate::keyboards::{self, Evdev, KeySource};
 use crate::keymap;
 use crate::notify::{Lasts, Notifier};
 use crate::overlay::{self, Overlay};
@@ -21,6 +22,7 @@ use crate::wl::Wl;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -92,6 +94,7 @@ pub struct Server {
     /// Dropped last-but-one: puts the owner's cursor back.
     _cursor: Option<RobotCursor>,
     feedback: Arc<Feedback>,
+    keyboards: Arc<AtomicUsize>,
 }
 
 impl Server {
@@ -142,17 +145,47 @@ impl Server {
         });
         feedback.notifier.show(
             &format!("hyprhands is driving {}", monitor.name),
-            "Move the mouse or switch monitors to take over; `hyprhands stop` stops it.",
+            "Move the mouse, press a key, or switch monitors to take over; `hyprhands stop` stops it.",
             Lasts::Session,
         );
-        let server = Self { hypr, wl, hub, monitor, config, takeover, a11y: A11y::connect().ok(), claimed: None, overlay, _seat: seat, _cursor: cursor, feedback };
+        let server = Self {
+            hypr,
+            wl,
+            hub,
+            monitor,
+            config,
+            takeover,
+            a11y: A11y::connect().ok(),
+            claimed: None,
+            overlay,
+            _seat: seat,
+            _cursor: cursor,
+            feedback,
+            keyboards: Arc::new(AtomicUsize::new(0)),
+        };
         server.watch();
         Ok(server)
     }
 
-    /// Two watchers feed the takeover state between requests: the cursor, polled over the request
-    /// socket, and the focused monitor, from the event stream.
+    /// Three watchers feed the takeover state between requests: the keyboards, read from evdev, the
+    /// cursor, polled over the request socket, and the focused monitor, from the event stream.
     fn watch(&self) {
+        let (seat, fb, readable) = (
+            self.takeover.clone(),
+            self.feedback.clone(),
+            self.keyboards.clone(),
+        );
+        let mut source = Evdev::open();
+        readable.store(source.readable(), Ordering::Relaxed);
+        std::thread::spawn(move || {
+            loop {
+                let reason = keyboards::pump(&mut source, &seat, CURSOR_POLL);
+                readable.store(source.readable(), Ordering::Relaxed);
+                if let Some(r) = reason {
+                    fb.stopped(&r);
+                }
+            }
+        });
         let (hypr, seat, fb) = (self.hypr.clone(), self.takeover.clone(), self.feedback.clone());
         std::thread::spawn(move || loop {
             if let Ok(pos) = hypr.cursor() {
@@ -234,7 +267,7 @@ impl Server {
         }
         match op {
             "hello" => Ok((
-                json!({"monitor": self.monitor, "outputs": self.wl.output_names(), "instance": self.hypr.signature(), "a11y": self.a11y.is_some()}),
+                json!({"monitor": self.monitor, "outputs": self.wl.output_names(), "instance": self.hypr.signature(), "a11y": self.a11y.is_some(), "keyboards": self.keyboards.load(Ordering::Relaxed)}),
                 None,
             )),
             "state" => Ok((

@@ -11,6 +11,7 @@ mod a11y;
 mod config;
 mod hypr;
 mod draw;
+mod keyboards;
 mod keymap;
 mod cursor;
 mod notify;
@@ -120,6 +121,16 @@ fn doctor() -> Result<()> {
     );
     let wl = wl::Wl::connect()?;
     ok("wayland", format!("screencopy, virtual pointer and keyboard bound; outputs {:?}", wl.output_names()));
+    match keyboards::KeySource::readable(&keyboards::Evdev::open()) {
+        0 => println!(
+            "[warn] {:<12} no keyboard readable: takeover sees the mouse and focus only",
+            "keyboard"
+        ),
+        n => ok(
+            "keyboard",
+            format!("{n} readable, read only: a key press takes over"),
+        ),
+    }
     match a11y::A11y::connect().and_then(|a| a.app_count()) {
         Ok(n) => ok("a11y", format!("AT-SPI bus up, {n} apps registered")),
         Err(e) => println!("[warn] {:<12} {e:#}: trees come back empty; OCR only", "a11y"),

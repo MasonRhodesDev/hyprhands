@@ -1,4 +1,4 @@
-//! Whether the owner has taken the seat back, judged from what Hyprland's IPC shows.
+//! Whether the owner has taken the seat back, judged from what Hyprland's IPC and the keyboards show.
 //!
 //! The first reason latches; every input after it is refused until the next session's
 //! `baseline`. Observations while hyprhands' own input runs, and for `SETTLE` after it, are its
@@ -9,11 +9,8 @@
 //!
 //! - The cursor more than `tolerance` px from where hyprhands last left it: a hand on the mouse.
 //! - The focused monitor leaving the driven one: a click or workspace switch elsewhere.
-//!
-//! Keystrokes are not among the signals: Hyprland's IPC never streams them, and hyprhands never
-//! changes the owner's config (a bind that reported keys would be exactly that). A keyboard-only
-//! takeover still shows once it moves focus to another monitor.
 
+use crate::keyboards::Press;
 use std::time::{Duration, Instant};
 
 pub const SETTLE: Duration = Duration::from_millis(400);
@@ -75,6 +72,16 @@ impl Takeover {
         if drift > self.tolerance {
             self.latch(format!("owner took over: mouse moved {drift:.0}px from where hyprhands left it"));
         }
+    }
+
+    pub fn key_pressed(&mut self, press: &Press, now: Instant) {
+        if press.virtual_device && self.echo(now) {
+            return;
+        }
+        self.latch(format!(
+            "owner took over: a key was pressed on {}",
+            press.device
+        ));
     }
 
     pub fn focused_monitor(&mut self, name: &str, driven: &str, now: Instant) {
