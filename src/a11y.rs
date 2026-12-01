@@ -18,12 +18,13 @@ use atspi::{AccessibilityConnection, CoordType, Interface, ObjectRefOwned, State
 use futures_util::future::join_all;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
-use zbus::{fdo::DBusProxy, names::BusName, proxy::CacheProperties};
+use zbus::{fdo::DBusProxy, names::BusName, proxy::CacheProperties, zvariant::ObjectPath};
 
 pub const NODE_CAP: usize = 3000;
 pub const TIME_CAP: Duration = Duration::from_millis(1500);
 const TEXT_CHARS: i32 = 500;
 const EXTENT_SANITY: i32 = 20000;
+const ACTION_WAIT: Duration = Duration::from_secs(2);
 
 const NS_STATE: &str = "https://accessibility.ubuntu.example.org/ns/state";
 const NS_ATTRIBUTES: &str = "https://accessibility.ubuntu.example.org/ns/attributes";
@@ -53,6 +54,7 @@ pub struct Node {
     /// x, y, w, h in the driven monitor's logical space; only for a showing, visible element.
     pub frame: Option<[f64; 4]>,
     pub actions: Vec<(String, String)>,
+    pub reference: Option<String>,
     pub attributes: Vec<(&'static str, String)>,
     pub text: String,
     pub children: Vec<usize>,
@@ -147,6 +149,24 @@ async fn before<F: std::future::Future>(deadline: Instant, fut: F) -> Option<F::
     }
 }
 
+pub fn node_ref(bus: &str, path: &str) -> String {
+    format!("{bus}{path}")
+}
+
+fn split_ref(reference: &str) -> Option<(&str, &str)> {
+    let (bus, path) = reference.split_at(reference.find('/')?);
+    BusName::try_from(bus).ok()?;
+    ObjectPath::try_from(path).ok()?;
+    Some((bus, path))
+}
+
+fn action_index<'a>(names: impl IntoIterator<Item = &'a str>, wanted: &str) -> Option<i32> {
+    names
+        .into_iter()
+        .position(|n| n == wanted)
+        .and_then(|i| i32::try_from(i).ok())
+}
+
 fn rescale(frame: &mut Option<[f64; 4]>, origin: (f64, f64), k: f64) {
     if let Some([x, y, w, h]) = frame {
         *frame = Some([
@@ -186,6 +206,31 @@ impl A11y {
 
     pub fn tree(&self, target: &Target) -> Result<Tree> {
         zbus::block_on(self.walk(target, Instant::now() + TIME_CAP))
+    }
+
+    pub fn act(&self, reference: &str, name: &str) -> Result<bool> {
+        let (bus, path) =
+            split_ref(reference).ok_or_else(|| anyhow!("{reference:?} is not a node ref"))?;
+        zbus::block_on(async {
+            let deadline = Instant::now() + ACTION_WAIT;
+            let proxy = ActionProxy::builder(&self.conn)
+                .destination(bus.to_owned())?
+                .path(path.to_owned())?
+                .cache_properties(CacheProperties::No)
+                .build()
+                .await?;
+            let actions = before(deadline, proxy.get_actions())
+                .await
+                .ok_or_else(|| anyhow!("the app did not answer"))??;
+            let index =
+                action_index(actions.iter().map(|a| a.name.as_str()), name).ok_or_else(|| {
+                    let offered: Vec<&str> = actions.iter().map(|a| a.name.as_str()).collect();
+                    anyhow!("the node has no action {name:?}; it offers {offered:?}")
+                })?;
+            Ok(before(deadline, proxy.do_action(index))
+                .await
+                .ok_or_else(|| anyhow!("the app did not answer"))??)
+        })
     }
 
     async fn accessible(&self, at: &ObjectRefOwned) -> zbus::Result<AccessibleProxy<'static>> {
@@ -489,6 +534,7 @@ impl A11y {
             }
         };
         let (frame, actions, text) = futures_util::join!(extents, actions, text);
+        let reference = (!actions.is_empty()).then(|| node_ref(dest.as_str(), path.as_str()));
 
         let attrs = attrs.unwrap_or_default();
         let attributes = ["placeholder", "placeholder-text"]
@@ -508,6 +554,7 @@ impl A11y {
                 states,
                 frame,
                 actions,
+                reference,
                 attributes,
                 text,
                 children: vec![],
@@ -575,6 +622,11 @@ fn write_xml(tree: &Tree, id: usize, root: bool, out: &mut String) {
     }
     for s in &n.states {
         let _ = write!(out, r#" st:{s}="true""#);
+    }
+    if let Some(reference) = &n.reference {
+        out.push_str(" ref=\"");
+        escape(reference, out);
+        out.push('"');
     }
     if let Some([x, y, w, h]) = n.frame {
         let _ = write!(out, r#" cp:screencoord="({x}, {y})" cp:size="({w}, {h})""#);
@@ -660,6 +712,60 @@ mod tests {
                 ..target
             }
         ));
+    }
+
+    #[test]
+    fn a_node_ref_names_its_bus_and_path_and_rejects_anything_else() {
+        let reference = node_ref(":1.42", "/org/a11y/atspi/accessible/7");
+        assert_eq!(reference, ":1.42/org/a11y/atspi/accessible/7");
+        assert_eq!(
+            split_ref(&reference),
+            Some((":1.42", "/org/a11y/atspi/accessible/7"))
+        );
+        assert_eq!(
+            split_ref("org.example.App/root"),
+            Some(("org.example.App", "/root"))
+        );
+        assert_eq!(split_ref(":1.42"), None);
+        assert_eq!(split_ref("/org/a11y"), None);
+        assert_eq!(split_ref(":1.42/bad path"), None);
+        assert_eq!(split_ref(":1.42/trailing/"), None);
+    }
+
+    #[test]
+    fn an_action_is_found_by_its_index_among_all_the_node_offers() {
+        let offered = ["", "do default", "click", "showContextMenu"];
+        assert_eq!(action_index(offered, "click"), Some(2));
+        assert_eq!(action_index(offered, "showContextMenu"), Some(3));
+        assert_eq!(action_index(offered, "press"), None);
+    }
+
+    #[test]
+    fn xml_gives_a_ref_to_each_node_with_actions() {
+        let mut t = Tree::empty();
+        t.push(
+            0,
+            Node {
+                role: "push-button".into(),
+                name: "New Tab".into(),
+                actions: vec![("press".into(), "press".into())],
+                reference: Some(node_ref(":1.9", "/org/a11y/atspi/accessible/3")),
+                ..Default::default()
+            },
+        );
+        t.push(
+            0,
+            Node {
+                role: "label".into(),
+                name: "Tabs".into(),
+                ..Default::default()
+            },
+        );
+        let xml = t.xml();
+        assert!(xml.contains(
+            r#"<push-button name="New Tab" ref=":1.9/org/a11y/atspi/accessible/3" act:press_desc="press" />"#
+        ));
+        assert!(xml.contains(r#"<label name="Tabs" />"#));
     }
 
     #[test]

@@ -29,7 +29,7 @@ const CURSOR_POLL: Duration = Duration::from_millis(100);
 const LAUNCH_WAIT: Duration = Duration::from_secs(10);
 const CLICK_SETTLE: Duration = Duration::from_millis(20);
 /// Ops that put input on the seat: refused once the owner took over or pressed the panic file.
-const INPUT_OPS: [&str; 9] = ["click", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn"];
+const INPUT_OPS: [&str; 10] = ["click", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn", "action"];
 
 pub fn stop_file() -> PathBuf {
     hypr::runtime_dir().join("hyprhands-stop")
@@ -428,6 +428,17 @@ impl Server {
                 self.claimed = Some(addr.to_owned());
             }
             "launch" => return self.launch(req),
+            "action" => {
+                let reference = req["ref"].as_str().ok_or_else(|| anyhow!("missing ref"))?;
+                let name = req["name"].as_str().ok_or_else(|| anyhow!("missing action name"))?;
+                let a11y = match self.a11y.take() {
+                    Some(a) => a,
+                    None => A11y::connect()?,
+                };
+                let accepted = a11y.act(reference, name);
+                self.a11y = Some(a11y);
+                return Ok(json!({"accepted": accepted?}));
+            }
             "spawn" => {
                 let argv = argv(req)?;
                 use std::os::unix::process::CommandExt;
@@ -527,6 +538,7 @@ fn describe(op: &str, req: &Value) -> String {
         }
         "focus" | "bring" => format!("{op} window {}", req["address"].as_str().unwrap_or_default()),
         "launch" | "spawn" => format!("{op} {}", req["argv"][0].as_str().unwrap_or_default()),
+        "action" => format!("{} an element", req["name"].as_str().unwrap_or("act on")),
         other => other.to_owned(),
     }
 }
@@ -609,5 +621,11 @@ mod tests {
         assert_eq!(describe("scroll", &json!({"notches": -3})), "scroll up 3");
         assert_eq!(describe("type", &json!({"text": "hi\nthere"})), "type \u{201c}hi there\u{201d}");
         assert_eq!(describe("launch", &json!({"argv": ["chromium", "--x"]})), "launch chromium");
+        assert_eq!(describe("action", &json!({"ref": ":1.2/a", "name": "press"})), "press an element");
+    }
+
+    #[test]
+    fn an_action_is_input_the_owner_can_stop() {
+        assert!(INPUT_OPS.contains(&"action"));
     }
 }
