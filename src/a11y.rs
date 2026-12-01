@@ -160,11 +160,38 @@ fn split_ref(reference: &str) -> Option<(&str, &str)> {
     Some((bus, path))
 }
 
+fn listed(action: &str) -> bool {
+    !action.is_empty()
+        && action
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn action_index<'a>(names: impl IntoIterator<Item = &'a str>, wanted: &str) -> Option<i32> {
+    if !listed(wanted) {
+        return None;
+    }
     names
         .into_iter()
         .position(|n| n == wanted)
         .and_then(|i| i32::try_from(i).ok())
+}
+
+fn owned_by(owner: Option<u32>, agent: u32) -> Result<()> {
+    match owner {
+        Some(pid) if pid == agent => Ok(()),
+        Some(pid) => Err(anyhow!(
+            "that node belongs to process {pid}, not the agent's window (process {agent})"
+        )),
+        None => Err(anyhow!("the node's app is no longer on the bus")),
+    }
+}
+
+pub fn lost_bus(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<zbus::Error>(),
+        Some(zbus::Error::InputOutput(_) | zbus::Error::Handshake(_))
+    )
 }
 
 fn rescale(frame: &mut Option<[f64; 4]>, origin: (f64, f64), k: f64) {
@@ -206,6 +233,33 @@ impl A11y {
 
     pub fn tree(&self, target: &Target) -> Result<Tree> {
         zbus::block_on(self.walk(target, Instant::now() + TIME_CAP))
+    }
+
+    pub fn claim(&self, reference: &str, agent_pid: u32) -> Result<String> {
+        let (bus, path) =
+            split_ref(reference).ok_or_else(|| anyhow!("{reference:?} is not a node ref"))?;
+        zbus::block_on(async {
+            let deadline = Instant::now() + ACTION_WAIT;
+            let dbus = DBusProxy::new(&self.conn).await?;
+            let owner = before(
+                deadline,
+                dbus.get_connection_unix_process_id(BusName::try_from(bus.to_owned())?),
+            )
+            .await
+            .ok_or_else(|| anyhow!("the bus did not answer"))?
+            .ok();
+            owned_by(owner, agent_pid)?;
+            let node = AccessibleProxy::builder(&self.conn)
+                .destination(bus.to_owned())?
+                .path(path.to_owned())?
+                .cache_properties(CacheProperties::No)
+                .build()
+                .await?;
+            Ok(before(deadline, node.name())
+                .await
+                .and_then(Result::ok)
+                .unwrap_or_default())
+        })
     }
 
     pub fn act(&self, reference: &str, name: &str) -> Result<bool> {
@@ -487,12 +541,7 @@ impl A11y {
                 .await
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|a| {
-                    !a.name.is_empty()
-                        && a.name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                })
+                .filter(|a| listed(&a.name))
                 .map(|a| {
                     let desc = if a.description.is_empty() {
                         a.name.clone()
@@ -738,6 +787,34 @@ mod tests {
         assert_eq!(action_index(offered, "click"), Some(2));
         assert_eq!(action_index(offered, "showContextMenu"), Some(3));
         assert_eq!(action_index(offered, "press"), None);
+    }
+
+    #[test]
+    fn only_a_named_action_the_tree_could_list_is_found() {
+        let offered = ["", "do default", "click"];
+        assert_eq!(action_index(offered, ""), None);
+        assert_eq!(action_index(offered, "do default"), None);
+        assert_eq!(action_index(offered, "click"), Some(2));
+    }
+
+    #[test]
+    fn a_node_in_another_app_is_refused() {
+        assert!(owned_by(Some(4242), 4242).is_ok());
+        let err = owned_by(Some(1000), 4242).unwrap_err().to_string();
+        assert!(err.contains("1000") && err.contains("4242"), "{err}");
+        assert!(owned_by(None, 4242).is_err());
+    }
+
+    #[test]
+    fn only_a_broken_connection_counts_as_a_lost_bus() {
+        let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(lost_bus(&anyhow::Error::from(zbus::Error::InputOutput(
+            broken.into()
+        ))));
+        assert!(!lost_bus(&anyhow!("the node has no action \"press\"")));
+        assert!(!lost_bus(&anyhow::Error::from(
+            zbus::Error::MissingParameter("x")
+        )));
     }
 
     #[test]

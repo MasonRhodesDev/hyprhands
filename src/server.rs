@@ -431,12 +431,21 @@ impl Server {
             "action" => {
                 let reference = req["ref"].as_str().ok_or_else(|| anyhow!("missing ref"))?;
                 let name = req["name"].as_str().ok_or_else(|| anyhow!("missing action name"))?;
+                let win = self.window()?.ok_or_else(|| anyhow!("no agent window to act in"))?;
+                let pid = win["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).ok_or_else(|| anyhow!("the agent window has no pid"))?;
                 let a11y = match self.a11y.take() {
                     Some(a) => a,
                     None => A11y::connect()?,
                 };
-                let accepted = a11y.act(reference, name);
-                self.a11y = Some(a11y);
+                let accepted = a11y.claim(reference, pid).and_then(|label| {
+                    if let (Some(o), None) = (&self.feedback.overlay, req["caption"].as_str()) {
+                        o.caption(action_caption(name, &label, win["class"].as_str().unwrap_or_default()));
+                    }
+                    a11y.act(reference, name)
+                });
+                if !accepted.as_ref().is_err_and(a11y::lost_bus) {
+                    self.a11y = Some(a11y);
+                }
                 return Ok(json!({"accepted": accepted?}));
             }
             "spawn" => {
@@ -543,6 +552,14 @@ fn describe(op: &str, req: &Value) -> String {
     }
 }
 
+fn action_caption(action: &str, label: &str, class: &str) -> String {
+    match (label.trim(), class) {
+        ("", "") => format!("{action} an element"),
+        ("", class) => format!("{action} in {class}"),
+        (label, _) => format!("{action} \u{2018}{label}\u{2019}"),
+    }
+}
+
 /// SIGTERM, SIGINT or SIGHUP end the process without running `Drop`, so a signal thread takes the
 /// overlay and the session's notice down at once and then puts the owner's cursor back (which takes
 /// about a second). (A closed stdin, the usual end, runs `Drop` normally.)
@@ -622,6 +639,13 @@ mod tests {
         assert_eq!(describe("type", &json!({"text": "hi\nthere"})), "type \u{201c}hi there\u{201d}");
         assert_eq!(describe("launch", &json!({"argv": ["chromium", "--x"]})), "launch chromium");
         assert_eq!(describe("action", &json!({"ref": ":1.2/a", "name": "press"})), "press an element");
+    }
+
+    #[test]
+    fn an_action_caption_names_the_element_or_its_app() {
+        assert_eq!(action_caption("press", "New Tab", "chromium"), "press \u{2018}New Tab\u{2019}");
+        assert_eq!(action_caption("press", " ", "chromium"), "press in chromium");
+        assert_eq!(action_caption("click", "", ""), "click an element");
     }
 
     #[test]
