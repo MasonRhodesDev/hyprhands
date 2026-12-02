@@ -9,6 +9,7 @@
 //! hands out. The tree serializes as XML in the shape OSWorld's server writes, so jev's
 //! `osworld/a11y.py` reads it unchanged.
 
+use crate::redact::redact;
 use anyhow::{Context, Result, anyhow};
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::action::ActionProxy;
@@ -146,6 +147,17 @@ async fn before<F: std::future::Future>(deadline: Instant, fut: F) -> Option<F::
     {
         futures_util::future::Either::Left((out, _)) => Some(out),
         futures_util::future::Either::Right(_) => None,
+    }
+}
+
+fn scrub(node: &mut Node) {
+    for field in [&mut node.name, &mut node.text]
+        .into_iter()
+        .chain(node.attributes.iter_mut().map(|(_, v)| v))
+    {
+        if let std::borrow::Cow::Owned(clean) = redact(field) {
+            *field = clean;
+        }
     }
 }
 
@@ -596,20 +608,19 @@ impl A11y {
             })
             .collect();
         let descend = showing || states.iter().any(|s| s == "focused");
-        Ok((
-            Node {
-                role,
-                name: name.unwrap_or_default(),
-                states,
-                frame,
-                actions,
-                reference,
-                attributes,
-                text,
-                children: vec![],
-            },
-            descend,
-        ))
+        let mut node = Node {
+            role,
+            name: name.unwrap_or_default(),
+            states,
+            frame,
+            actions,
+            reference,
+            attributes,
+            text,
+            children: vec![],
+        };
+        scrub(&mut node);
+        Ok((node, descend))
     }
 }
 
@@ -761,6 +772,24 @@ mod tests {
                 ..target
             }
         ));
+    }
+
+    #[test]
+    fn a_token_on_screen_never_leaves_in_the_tree() {
+        let token = "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z5A";
+        let mut node = Node {
+            role: "entry".into(),
+            name: format!("Token {token}"),
+            text: token.into(),
+            attributes: vec![("placeholder", format!("e.g. {token}"))],
+            ..Default::default()
+        };
+        scrub(&mut node);
+        let mut t = Tree::empty();
+        t.push(0, node);
+        let xml = t.xml();
+        assert!(!xml.contains(token));
+        assert!(xml.contains(r#"<entry name="Token [redacted]" attr:placeholder="e.g. [redacted]">[redacted]</entry>"#));
     }
 
     #[test]

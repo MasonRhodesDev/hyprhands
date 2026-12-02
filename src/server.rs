@@ -634,7 +634,7 @@ fn describe(op: &str, req: &Value) -> String {
         }
         "key" => format!("key {}", req["combo"].as_str().unwrap_or_default()),
         "type" => {
-            let text: String = req["text"].as_str().unwrap_or_default().chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            let text: String = crate::redact::redact(req["text"].as_str().unwrap_or_default()).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
             format!("type \u{201c}{text}\u{201d}")
         }
         "focus" | "bring" => format!("{op} window {}", req["address"].as_str().unwrap_or_default()),
@@ -645,6 +645,7 @@ fn describe(op: &str, req: &Value) -> String {
 }
 
 fn action_caption(action: &str, label: &str, class: &str) -> String {
+    let label = crate::redact::redact(label);
     match (label.trim(), class) {
         ("", "") => format!("{action} an element"),
         ("", class) => format!("{action} in {class}"),
@@ -730,6 +731,7 @@ mod tests {
         assert_eq!(describe("scroll", &json!({"notches": -3})), "scroll up 3");
         assert_eq!(describe("type", &json!({"text": "hi\nthere"})), "type \u{201c}hi there\u{201d}");
         assert_eq!(describe("launch", &json!({"argv": ["chromium", "--x"]})), "launch chromium");
+        assert_eq!(describe("type", &json!({"text": "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z5A"})), "type \u{201c}[redacted]\u{201d}");
         assert_eq!(describe("action", &json!({"ref": ":1.2/a", "name": "press"})), "press an element");
     }
 
@@ -738,6 +740,14 @@ mod tests {
         assert_eq!(action_caption("press", "New Tab", "chromium"), "press \u{2018}New Tab\u{2019}");
         assert_eq!(action_caption("press", " ", "chromium"), "press in chromium");
         assert_eq!(action_caption("click", "", ""), "click an element");
+    }
+
+    #[test]
+    fn an_action_caption_never_shows_a_token_in_the_label() {
+        let token = "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z5A";
+        let caption = action_caption("press", &format!("Copy {token}"), "chromium");
+        assert!(!caption.contains(token));
+        assert_eq!(caption, "press \u{2018}Copy [redacted]\u{2019}");
     }
 
     #[test]
