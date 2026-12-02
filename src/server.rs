@@ -553,6 +553,7 @@ fn describe(op: &str, req: &Value) -> String {
 }
 
 fn action_caption(action: &str, label: &str, class: &str) -> String {
+    let label = crate::redact::redact(label);
     match (label.trim(), class) {
         ("", "") => format!("{action} an element"),
         ("", class) => format!("{action} in {class}"),
@@ -647,6 +648,14 @@ mod tests {
         assert_eq!(action_caption("press", "New Tab", "chromium"), "press \u{2018}New Tab\u{2019}");
         assert_eq!(action_caption("press", " ", "chromium"), "press in chromium");
         assert_eq!(action_caption("click", "", ""), "click an element");
+    }
+
+    #[test]
+    fn an_action_caption_never_shows_a_token_in_the_label() {
+        let token = "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z5A";
+        let caption = action_caption("press", &format!("Copy {token}"), "chromium");
+        assert!(!caption.contains(token));
+        assert_eq!(caption, "press \u{2018}Copy [redacted]\u{2019}");
     }
 
     #[test]
