@@ -2,3 +2,4 @@
 packaging/arch/*/
 packaging/arch/*.pkg.tar.*
 packaging/arch/*.log
+__pycache__/

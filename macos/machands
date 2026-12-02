@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""machands: computer use on a Mac through Hammerspoon, which holds the Screen Recording and
+Accessibility grants. Coordinates are logical points of the driven screen, origin top left.
+
+  machands doctor                      what this Mac can and cannot do
+  machands shot [--out F] [--native]   capture the screen to a file and print its path
+  machands click X Y [--right] [--double]
+  machands move X Y
+  machands type TEXT
+  machands key COMBO                   e.g. cmd+space, return, cmd+shift+t
+  machands scroll NOTCHES [--at X Y]   positive scrolls down
+  machands tree [--all] [--json]       labelled controls of the front app, with ids
+  machands press ID                    AXPress the element ID from the last tree
+  machands focused                     the focused text field
+  machands state                       front window, cursor, takeover
+  machands windows                     on-screen windows, front first
+  machands open APP [URL]
+  machands stop | resume               refuse all input until resume
+  machands serve [--monitor NAME]      hyprhands framed protocol on stdio, for jev over ssh
+  machands mcp                         an MCP server on stdio
+"""
+
+import argparse
+import base64
+import json
+import os
+import struct
+import subprocess
+import sys
+import time
+
+HS_CANDIDATES = [
+    os.environ.get("MACHANDS_HS", ""),
+    "/Applications/Hammerspoon.app/Contents/Frameworks/hs/hs",
+    "/opt/homebrew/bin/hs",
+    "/usr/local/bin/hs",
+]
+STATE_DIR = os.path.expanduser("~/.local/state/machands")
+STOP_FILE = os.path.join(STATE_DIR, "stop")
+POLL = 0.03
+JOB_TIMEOUT = 15.0
+MAX_REQUEST = 16 << 20
+
+
+class HandsError(RuntimeError):
+    pass
+
+
+def hs_path():
+    for c in HS_CANDIDATES:
+        if c and os.access(c, os.X_OK):
+            return c
+    raise HandsError("no hs command: install Hammerspoon and load hs.ipc in its init.lua")
+
+
+def lua_long_string(text):
+    level = 0
+    while ("]" + "=" * level + "]") in text:
+        level += 1
+    eq = "=" * level
+    return "[" + eq + "[" + text + "]" + eq + "]"
+
+
+def raw_call(req):
+    body = json.dumps(req, separators=(",", ":"))
+    code = (
+        "if not Machands then return '{\"ok\":false,\"error\":\"machands.lua is not loaded in Hammerspoon\"}' end "
+        "return Machands.call(" + lua_long_string(body) + ")"
+    )
+    try:
+        out = subprocess.run(
+            [hs_path(), "-q", "-t", "30", "-c", code], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=40
+        )
+    except subprocess.TimeoutExpired:
+        raise HandsError("Hammerspoon did not answer within 40s")
+    text = out.stdout.strip()
+    if out.returncode != 0 or not text.startswith("{"):
+        detail = (text or out.stderr.strip() or "no output").splitlines()[-1]
+        raise HandsError("Hammerspoon did not answer (is it running with hs.ipc loaded?): " + detail)
+    return json.loads(text)
+
+
+def call(req):
+    reply = raw_call(req)
+    while reply.get("ok") and "pending" in reply:
+        job = reply["pending"]
+        deadline = time.monotonic() + JOB_TIMEOUT
+        while True:
+            time.sleep(POLL)
+            reply = raw_call({"op": "result", "job": job})
+            if not (reply.get("ok") and "pending" in reply):
+                break
+            if time.monotonic() > deadline:
+                raise HandsError("the " + req["op"] + " job did not finish in time")
+    if not reply.pop("ok", False):
+        raise HandsError(reply.get("error", "unknown error"))
+    return reply
+
+
+class Session:
+    def __init__(self, client, monitor=None, quiet=False):
+        self.client, self.monitor, self.quiet = client, monitor, quiet
+        self.start()
+
+    def start(self):
+        self.hello = call({"op": "hello", "client": self.client, "monitor": self.monitor, "quiet": self.quiet})
+        self.id = self.hello["session"]
+
+    def __call__(self, op, **args):
+        try:
+            return call(dict(args, op=op, session=self.id))
+        except HandsError as e:
+            if not str(e).startswith("no session "):
+                raise
+            self.start()
+            return call(dict(args, op=op, session=self.id))
+
+    def close(self):
+        try:
+            call({"op": "bye", "session": self.id})
+        except HandsError:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+def read_and_remove(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def visible(frame, w, h):
+    if not frame:
+        return False
+    x, y, fw, fh = frame
+    if fw < 4 or fh < 4:
+        return False
+    cx, cy = x + fw / 2, y + fh / 2
+    return 0 <= cx < w and 0 <= cy < h
+
+
+def outline(tree, monitor, everything=False):
+    w, h = monitor["width"], monitor["height"]
+    nodes = tree.get("nodes", [])
+    lines = ["app: %s (pid %s)%s" % (tree.get("app"), tree.get("pid"), ", walk capped" if tree.get("capped") else "")]
+    for n in nodes:
+        label = n.get("label", "")
+        role = n.get("role", "")
+        if not everything and not (label and visible(n.get("frame"), w, h)):
+            continue
+        if not everything and role in ("AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXUnknown") and not n.get("press"):
+            continue
+        f = n.get("frame") or [0, 0, 0, 0]
+        extra = ""
+        if n.get("value"):
+            extra += " value=%s" % json.dumps(n["value"][:80])
+        if "checked" in n:
+            extra += " on" if n["checked"] else " off"
+        if n.get("focused") and role not in ("AXCell", "AXRow"):
+            extra += " focused"
+        if n.get("press"):
+            extra += " press"
+        lines.append(
+            "[%d] %s %s at %d,%d %dx%d center %d,%d%s"
+            % (n["id"], role, json.dumps(label), f[0], f[1], f[2], f[3], f[0] + f[2] / 2, f[1] + f[3] / 2, extra)
+        )
+    return "\n".join(lines)
+
+
+def describe_state(state):
+    win = state.get("window") or {}
+    parts = [
+        "front: %s %s" % (win.get("class", "?"), json.dumps(win.get("title", ""))),
+        "frame: %s" % (win.get("frame"),),
+        "cursor: %s" % (state.get("cursor"),),
+    ]
+    for flag in ("takeover", "stop_file", "locked", "secure_input"):
+        if state.get(flag):
+            parts.append("%s: %s" % (flag, state[flag]))
+    return "\n".join(parts)
+
+
+
+
+def read_frame(stream):
+    head = stream.read(4)
+    if len(head) < 4:
+        return None
+    (n,) = struct.unpack(">I", head)
+    if n > MAX_REQUEST:
+        raise HandsError("request of %d bytes is over the limit" % n)
+    body = stream.read(n)
+    if len(body) < n:
+        return None
+    return json.loads(body)
+
+
+def write_frame(stream, header, blob=None):
+    if blob is not None:
+        header["blob"] = len(blob)
+    body = json.dumps(header).encode()
+    stream.write(struct.pack(">I", len(body)) + body)
+    if blob is not None:
+        stream.write(blob)
+    stream.flush()
+
+
+def serve(monitor):
+    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+    session = None
+    try:
+        while True:
+            req = read_frame(stdin)
+            if req is None:
+                return
+            op = req.get("op", "")
+            try:
+                if op == "hello":
+                    if session is None:
+                        session = Session(req.get("client") or "jev", req.get("monitor") or monitor)
+                    write_frame(stdout, dict(session.hello, ok=True))
+                    continue
+                if session is None:
+                    session = Session("jev", monitor)
+                args = {k: v for k, v in req.items() if k not in ("op", "session", "path")}
+                if op == "screenshot":
+                    args.setdefault("format", "jpeg")
+                    reply = session("screenshot", **args)
+                    blob = read_and_remove(reply.pop("path"))
+                    write_frame(stdout, dict(reply, ok=True), blob)
+                else:
+                    write_frame(stdout, dict(session(op, **args), ok=True))
+            except Exception as e:
+                write_frame(stdout, {"ok": False, "error": str(e) or type(e).__name__})
+    finally:
+        if session is not None:
+            session.close()
+
+
+
+
+TOOLS = [
+    {
+        "name": "screenshot",
+        "description": "Capture the Mac's screen. The image is in logical points, so a pixel in it is the coordinate to click. Hammerspoon hides its own overlay for the capture.",
+        "inputSchema": {"type": "object", "properties": {"native": {"type": "boolean", "description": "full Retina resolution instead of points"}}},
+    },
+    {
+        "name": "click",
+        "description": "Click at x,y in screen points (the screenshot's pixels). Refused after the owner touches the mouse or keyboard, while the stop file exists, or while the screen is locked.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "button": {"type": "string", "enum": ["left", "right"]},
+                "count": {"type": "integer", "minimum": 1, "maximum": 3},
+            },
+            "required": ["x", "y"],
+        },
+    },
+    {
+        "name": "type_text",
+        "description": "Type text into the focused control. Refused while macOS secure input is on (a password field).",
+        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+    },
+    {
+        "name": "key",
+        "description": "Press a key combo such as cmd+space, return, escape, cmd+shift+t, tab. Combos bound in AeroSpace are refused.",
+        "inputSchema": {"type": "object", "properties": {"combo": {"type": "string"}}, "required": ["combo"]},
+    },
+    {
+        "name": "scroll",
+        "description": "Scroll by notches (positive is down), over x,y when given.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"notches": {"type": "integer"}, "x": {"type": "number"}, "y": {"type": "number"}},
+            "required": ["notches"],
+        },
+    },
+    {
+        "name": "tree",
+        "description": "The front app's labelled on-screen controls from the accessibility tree: id, role, label, frame and centre in points. Cheaper and more exact than reading a screenshot.",
+        "inputSchema": {"type": "object", "properties": {"all": {"type": "boolean", "description": "every node, not only labelled visible ones"}}},
+    },
+    {
+        "name": "press",
+        "description": "AXPress an element by its id from the last tree call: presses the control the app declared, wherever it is.",
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+    },
+    {
+        "name": "state",
+        "description": "The front window, cursor position, and whether input is refused (takeover, stop file, locked screen, secure input).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "open_app",
+        "description": "Open or bring forward an app by name (System Settings, Chromium, Finder), optionally with a URL or a file path.",
+        "inputSchema": {"type": "object", "properties": {"app": {"type": "string"}, "url": {"type": "string"}}, "required": ["app"]},
+    },
+]
+
+
+def run_tool(name, args):
+    with Session("mcp") as s:
+        if name == "screenshot":
+            reply = s("screenshot", format="jpeg", logical=not args.get("native"))
+            data = read_and_remove(reply["path"])
+            m = s.hello["monitor"]
+            note = "screen %s, %gx%g points, image %dx%d" % (m["name"], m["width"], m["height"], reply["width"], reply["height"])
+            return [
+                {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": "image/jpeg"},
+                {"type": "text", "text": note},
+            ]
+        if name == "click":
+            s("click", x=args["x"], y=args["y"], button=args.get("button", "left"), count=args.get("count", 1))
+            return [{"type": "text", "text": "clicked " + describe_state(s("state"))}]
+        if name == "type_text":
+            s("type", text=args["text"])
+            return [{"type": "text", "text": "typed %d characters" % len(args["text"])}]
+        if name == "key":
+            s("key", combo=args["combo"])
+            return [{"type": "text", "text": "pressed " + args["combo"]}]
+        if name == "scroll":
+            s("scroll", **{k: args[k] for k in ("notches", "x", "y") if k in args})
+            return [{"type": "text", "text": "scrolled %s" % args["notches"]}]
+        if name == "tree":
+            return [{"type": "text", "text": outline(s("tree"), s.hello["monitor"], args.get("all", False))}]
+        if name == "press":
+            done = s("ax_press", id=args["id"]).get("done")
+            return [{"type": "text", "text": "pressed" if done else "the element refused AXPress; click its centre instead"}]
+        if name == "state":
+            return [{"type": "text", "text": describe_state(s("state"))}]
+        if name == "open_app":
+            s("launch", app=args["app"], url=args.get("url"))
+            time.sleep(0.8)
+            return [{"type": "text", "text": describe_state(s("state"))}]
+    raise HandsError("no tool " + name)
+
+
+def mcp():
+    def send(msg):
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method, mid = msg.get("method"), msg.get("id")
+        if mid is None:
+            continue
+        if method == "initialize":
+            version = (msg.get("params") or {}).get("protocolVersion") or "2025-06-18"
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "machands", "version": "0.1.0"},
+                "instructions": "Computer use on this Mac through Hammerspoon. Coordinates are screen points; the screenshot tool returns an image whose pixels are points. Prefer tree plus press for controls, screenshot plus click otherwise. When the owner uses the mouse or keyboard, input is refused until 5 seconds pass without them; wait and retry rather than working around it. Password fields and secure input are always the owner's.",
+            }})
+        elif method == "ping":
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+        elif method == "tools/call":
+            params = msg.get("params") or {}
+            try:
+                content = run_tool(params.get("name", ""), params.get("arguments") or {})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"content": content}})
+            except Exception as e:
+                send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "error: %s" % e}], "isError": True}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no method " + str(method)}})
+
+
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="machands", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("doctor")
+    shot = sub.add_parser("shot")
+    shot.add_argument("--out")
+    shot.add_argument("--native", action="store_true")
+    shot.add_argument("--png", action="store_true")
+    for name in ("click", "move"):
+        c = sub.add_parser(name)
+        c.add_argument("x", type=float)
+        c.add_argument("y", type=float)
+        if name == "click":
+            c.add_argument("--right", action="store_true")
+            c.add_argument("--double", action="store_true")
+    sub.add_parser("type").add_argument("text")
+    sub.add_parser("key").add_argument("combo")
+    sc = sub.add_parser("scroll")
+    sc.add_argument("notches", type=int)
+    sc.add_argument("--at", nargs=2, type=float)
+    tr = sub.add_parser("tree")
+    tr.add_argument("--all", action="store_true")
+    tr.add_argument("--json", action="store_true")
+    sub.add_parser("press").add_argument("id", type=int)
+    sub.add_parser("focused")
+    sub.add_parser("state")
+    sub.add_parser("windows")
+    op = sub.add_parser("open")
+    op.add_argument("app")
+    op.add_argument("url", nargs="?")
+    sub.add_parser("stop")
+    sub.add_parser("resume")
+    sv = sub.add_parser("serve")
+    sv.add_argument("--monitor")
+    sub.add_parser("mcp")
+    a = p.parse_args(argv)
+
+    try:
+        if a.cmd == "serve":
+            return serve(a.monitor)
+        if a.cmd == "mcp":
+            return mcp()
+        if a.cmd == "stop":
+            os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+            open(STOP_FILE, "a").close()
+            print("input refused until `machands resume`")
+            return
+        if a.cmd == "resume":
+            try:
+                os.remove(STOP_FILE)
+            except FileNotFoundError:
+                pass
+            print("input allowed")
+            return
+        if a.cmd == "doctor":
+            print(json.dumps(call({"op": "doctor"}), indent=2))
+            return
+        with Session("machands " + a.cmd, quiet=a.cmd in ("doctor", "state", "windows", "focused")) as s:
+            if a.cmd == "shot":
+                fmt = "png" if a.png else "jpeg"
+                ext = "png" if a.png else "jpg"
+                out = a.out or os.path.join(STATE_DIR, "shot-%d.%s" % (int(time.time()), ext))
+                r = s("screenshot", format=fmt, logical=not a.native, path=os.path.abspath(out))
+                print("%s %dx%d" % (r["path"], r["width"], r["height"]))
+            elif a.cmd == "click":
+                s("click", x=a.x, y=a.y, button="right" if a.right else "left", count=2 if a.double else 1)
+            elif a.cmd == "move":
+                s("move", x=a.x, y=a.y)
+            elif a.cmd == "type":
+                s("type", text=a.text)
+            elif a.cmd == "key":
+                s("key", combo=a.combo)
+            elif a.cmd == "scroll":
+                args = {"notches": a.notches}
+                if a.at:
+                    args.update(x=a.at[0], y=a.at[1])
+                s("scroll", **args)
+            elif a.cmd == "tree":
+                t = s("tree")
+                print(json.dumps(t, indent=1) if a.json else outline(t, s.hello["monitor"], a.all))
+            elif a.cmd == "press":
+                print("pressed" if s("ax_press", id=a.id).get("done") else "refused")
+            elif a.cmd == "focused":
+                print(json.dumps(s("focused").get("field"), indent=2))
+            elif a.cmd == "state":
+                print(describe_state(s("state")))
+            elif a.cmd == "windows":
+                for w in s("windows")["windows"]:
+                    print("%s %s %s %s" % (w["address"], w["class"], json.dumps(w["title"]), w["frame"]))
+            elif a.cmd == "open":
+                s("launch", app=a.app, url=a.url)
+    except HandsError as e:
+        sys.exit("machands: %s" % e)
+
+
+if __name__ == "__main__":
+    main()
