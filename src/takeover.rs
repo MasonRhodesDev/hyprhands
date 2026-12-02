@@ -1,7 +1,9 @@
-//! Whether the owner has taken the seat back, judged from what Hyprland's IPC shows.
+//! Whether the owner has taken the seat back, judged from what Hyprland's IPC and the keyboards show.
 //!
-//! The first reason latches; every input after it is refused until the next session's
-//! `baseline`. Observations while hyprhands' own input runs, and for `SETTLE` after it, are its
+//! The first reason latches and every input after it is refused. With an idle period set, that
+//! is a pause: physical activity keeps it going, and once the owner has been idle that long
+//! `try_resume` takes a fresh baseline and hands the seat back. Without one, the latch lasts
+//! until the next session's `baseline`. Observations while hyprhands' own input runs, and for `SETTLE` after it, are its
 //! own echo (the pointer it moved, the focus it changed) and never count. The cursor seen during
 //! the echo becomes where hyprhands left it: the owner's config may warp it after a focus change
 //! (`cursor:no_warps = false` sends it to the focused window's centre), and that warp lands after
@@ -9,11 +11,8 @@
 //!
 //! - The cursor more than `tolerance` px from where hyprhands last left it: a hand on the mouse.
 //! - The focused monitor leaving the driven one: a click or workspace switch elsewhere.
-//!
-//! Keystrokes are not among the signals: Hyprland's IPC never streams them, and hyprhands never
-//! changes the owner's config (a bind that reported keys would be exactly that). A keyboard-only
-//! takeover still shows once it moves focus to another monitor.
 
+use crate::keyboards::Press;
 use std::time::{Duration, Instant};
 
 pub const SETTLE: Duration = Duration::from_millis(400);
@@ -24,11 +23,21 @@ pub struct Takeover {
     busy: u32,
     quiet_until: Option<Instant>,
     reason: Option<String>,
+    idle: Option<Duration>,
+    last_activity: Option<Instant>,
 }
 
 impl Takeover {
-    pub fn new(tolerance: f64) -> Self {
-        Self { tolerance, expected: None, busy: 0, quiet_until: None, reason: None }
+    pub fn new(tolerance: f64, idle: Option<Duration>) -> Self {
+        Self { tolerance, expected: None, busy: 0, quiet_until: None, reason: None, idle, last_activity: None }
+    }
+
+    pub fn resumable(&self) -> bool {
+        self.idle.is_some()
+    }
+
+    pub fn idle(&self) -> Option<Duration> {
+        self.idle
     }
 
     pub fn reason(&self) -> Option<&str> {
@@ -39,12 +48,22 @@ impl Takeover {
         self.busy > 0 || self.quiet_until.is_some_and(|q| now < q)
     }
 
-    fn latch(&mut self, reason: String) {
+    fn latch(&mut self, reason: String, now: Instant) {
         self.reason.get_or_insert(reason);
+        self.last_activity = Some(now);
     }
 
     pub fn baseline(&mut self, cursor: (f64, f64)) {
-        *self = Self { tolerance: self.tolerance, expected: Some(cursor), ..Self::new(self.tolerance) };
+        *self = Self { expected: Some(cursor), ..Self::new(self.tolerance, self.idle) };
+    }
+
+    pub fn try_resume(&mut self, cursor: Option<(f64, f64)>, now: Instant) -> bool {
+        let (Some(idle), Some(last), Some(cursor)) = (self.idle, self.last_activity, cursor) else { return false };
+        if self.reason.is_none() || now.duration_since(last) < idle {
+            return false;
+        }
+        self.baseline(cursor);
+        true
     }
 
     pub fn begin(&mut self) {
@@ -67,19 +86,38 @@ impl Takeover {
 
     pub fn cursor_seen(&mut self, pos: (f64, f64), now: Instant) {
         let Some(exp) = self.expected else { return };
+        if self.reason.is_some() {
+            if (pos.0 - exp.0).hypot(pos.1 - exp.1) >= 1.0 {
+                self.expected = Some(pos);
+                self.last_activity = Some(now);
+            }
+            return;
+        }
         if self.echo(now) {
             self.expected = Some(pos);
             return;
         }
         let drift = (pos.0 - exp.0).hypot(pos.1 - exp.1);
         if drift > self.tolerance {
-            self.latch(format!("owner took over: mouse moved {drift:.0}px from where hyprhands left it"));
+            self.latch(format!("owner took over: mouse moved {drift:.0}px from where hyprhands left it"), now);
         }
     }
 
+    pub fn key_pressed(&mut self, press: &Press, now: Instant) {
+        if press.virtual_device && self.echo(now) {
+            return;
+        }
+        self.latch(format!(
+            "owner took over: a key was pressed on {}",
+            press.device
+        ), now);
+    }
+
     pub fn focused_monitor(&mut self, name: &str, driven: &str, now: Instant) {
-        if name != driven && !self.echo(now) {
-            self.latch(format!("owner took over: focus moved to {name}"));
+        if self.reason.is_some() {
+            self.last_activity = Some(now);
+        } else if name != driven && !self.echo(now) {
+            self.latch(format!("owner took over: focus moved to {name}"), now);
         }
     }
 }
@@ -89,7 +127,7 @@ mod tests {
     use super::*;
 
     fn seat() -> (Takeover, Instant) {
-        let mut t = Takeover::new(64.0);
+        let mut t = Takeover::new(64.0, None);
         t.baseline((500.0, 500.0));
         (t, Instant::now())
     }
@@ -139,6 +177,70 @@ mod tests {
         assert!(t.reason().is_none());
         t.focused_monitor("DP-2", "HDMI-A-1", now);
         assert_eq!(t.reason(), Some("owner took over: focus moved to DP-2"));
+    }
+
+    fn pausing_seat() -> (Takeover, Instant) {
+        let mut t = Takeover::new(64.0, Some(Duration::from_secs(5)));
+        t.baseline((500.0, 500.0));
+        (t, Instant::now())
+    }
+
+    #[test]
+    fn a_pause_resumes_only_after_the_owner_has_been_idle() {
+        let (mut t, now) = pausing_seat();
+        t.cursor_seen((900.0, 500.0), now);
+        assert!(t.reason().is_some());
+        assert!(!t.try_resume(Some((900.0, 500.0)), now + Duration::from_secs(4)));
+        assert!(t.try_resume(Some((900.0, 500.0)), now + Duration::from_secs(5)));
+        assert!(t.reason().is_none());
+    }
+
+    #[test]
+    fn owner_activity_during_a_pause_restarts_the_idle_clock() {
+        let (mut t, now) = pausing_seat();
+        t.cursor_seen((900.0, 500.0), now);
+        t.cursor_seen((910.0, 500.0), now + Duration::from_secs(4));
+        assert!(!t.try_resume(Some((910.0, 500.0)), now + Duration::from_secs(8)));
+        t.focused_monitor("DP-2", "HDMI-A-1", now + Duration::from_secs(8));
+        assert!(!t.try_resume(Some((910.0, 500.0)), now + Duration::from_secs(12)));
+        assert!(t.try_resume(Some((910.0, 500.0)), now + Duration::from_secs(13)));
+    }
+
+    #[test]
+    fn a_key_during_a_pause_restarts_the_idle_clock() {
+        let (mut t, now) = pausing_seat();
+        t.focused_monitor("DP-2", "HDMI-A-1", now);
+        let press = Press { device: "Example Keyboard".into(), virtual_device: false };
+        t.key_pressed(&press, now + Duration::from_secs(4));
+        assert!(!t.try_resume(Some((500.0, 500.0)), now + Duration::from_secs(8)));
+        assert!(t.try_resume(Some((500.0, 500.0)), now + Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn a_resume_takes_a_fresh_baseline_so_the_owners_new_cursor_is_ours() {
+        let (mut t, now) = pausing_seat();
+        t.cursor_seen((900.0, 500.0), now);
+        let later = now + Duration::from_secs(6);
+        assert!(t.try_resume(Some((900.0, 500.0)), later));
+        t.cursor_seen((910.0, 505.0), later + Duration::from_millis(100));
+        assert!(t.reason().is_none());
+        t.cursor_seen((200.0, 500.0), later + Duration::from_millis(200));
+        assert!(t.reason().is_some(), "a second takeover pauses again");
+    }
+
+    #[test]
+    fn without_an_idle_period_the_latch_never_resumes() {
+        let (mut t, now) = seat();
+        t.cursor_seen((900.0, 500.0), now);
+        assert!(!t.resumable());
+        assert!(!t.try_resume(Some((900.0, 500.0)), now + Duration::from_secs(3600)));
+        assert!(t.reason().is_some());
+    }
+
+    #[test]
+    fn nothing_to_resume_when_nothing_took_over() {
+        let (mut t, now) = pausing_seat();
+        assert!(!t.try_resume(Some((500.0, 500.0)), now + Duration::from_secs(60)));
     }
 
     #[test]

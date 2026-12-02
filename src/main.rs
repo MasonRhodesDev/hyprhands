@@ -1,6 +1,6 @@
 //! hyprhands: fast, safe hands on a Hyprland desktop for agent loops.
 //!
-//!   hyprhands serve [--monitor NAME] [--tolerance PX] [--no-overlay] [--no-notify] [--tint] [--theme NAME|FILE]
+//!   hyprhands serve [--monitor NAME] [--tolerance PX] [--resume-idle SECS] [--no-overlay] [--no-notify] [--tint] [--theme NAME|FILE]
 //!                                                       the framed stdio protocol (proto.rs)
 //!   hyprhands doctor                                    what this session can and cannot do
 //!   hyprhands stop                                      refuse all input until the next session starts
@@ -11,6 +11,7 @@ mod a11y;
 mod config;
 mod hypr;
 mod draw;
+mod keyboards;
 mod keymap;
 mod cursor;
 mod notify;
@@ -30,6 +31,7 @@ struct Args {
     command: String,
     monitor: Option<String>,
     tolerance: f64,
+    resume_idle: u64,
     n: usize,
     class: Option<String>,
     overlay: bool,
@@ -41,11 +43,12 @@ struct Args {
 fn parse_args() -> Result<Args> {
     let mut it = std::env::args().skip(1);
     let command = it.next().unwrap_or_else(|| "help".into());
-    let mut args = Args { command, monitor: None, tolerance: server::DEFAULT_TOLERANCE, n: 10, class: None, overlay: true, notify: true, tint: false, theme: "construction".into() };
+    let mut args = Args { command, monitor: None, tolerance: server::DEFAULT_TOLERANCE, resume_idle: server::DEFAULT_RESUME_IDLE, n: 10, class: None, overlay: true, notify: true, tint: false, theme: "construction".into() };
     while let Some(a) = it.next() {
         match a.as_str() {
             "--monitor" => args.monitor = it.next(),
             "--tolerance" => args.tolerance = it.next().context("--tolerance needs a value")?.parse()?,
+            "--resume-idle" => args.resume_idle = it.next().context("--resume-idle needs seconds")?.parse()?,
             "--class" => args.class = it.next(),
             "--no-overlay" => args.overlay = false,
             "--no-notify" => args.notify = false,
@@ -77,7 +80,7 @@ fn discover_wayland() {
 }
 
 fn serve(args: &Args) -> Result<()> {
-    let mut server = server::Server::start(args.monitor.as_deref(), &server::Options { tolerance: args.tolerance, overlay: args.overlay, notify: args.notify, tint: args.tint, theme: args.theme.clone() })?;
+    let mut server = server::Server::start(args.monitor.as_deref(), &server::Options { tolerance: args.tolerance, resume_idle: (args.resume_idle > 0).then(|| std::time::Duration::from_secs(args.resume_idle)), overlay: args.overlay, notify: args.notify, tint: args.tint, theme: args.theme.clone() })?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let (mut input, mut output) = (stdin.lock(), stdout.lock());
@@ -120,6 +123,16 @@ fn doctor() -> Result<()> {
     );
     let wl = wl::Wl::connect()?;
     ok("wayland", format!("screencopy, virtual pointer and keyboard bound; outputs {:?}", wl.output_names()));
+    match keyboards::KeySource::readable(&keyboards::Evdev::open()) {
+        0 => println!(
+            "[warn] {:<12} no keyboard readable: takeover sees the mouse and focus only",
+            "keyboard"
+        ),
+        n => ok(
+            "keyboard",
+            format!("{n} readable, read only: a key press takes over"),
+        ),
+    }
     match a11y::A11y::connect().and_then(|a| a.app_count()) {
         Ok(n) => ok("a11y", format!("AT-SPI bus up, {n} apps registered")),
         Err(e) => println!("[warn] {:<12} {e:#}: trees come back empty; OCR only", "a11y"),
@@ -297,7 +310,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         _ => {
-            eprintln!("usage: hyprhands serve [--monitor NAME] [--tolerance PX] [--no-overlay] [--no-notify] [--tint] [--theme NAME|FILE] | doctor | stop | restore-cursor | bench [--monitor NAME] [--class C] [-n N]");
+            eprintln!("usage: hyprhands serve [--monitor NAME] [--tolerance PX] [--resume-idle SECS] [--no-overlay] [--no-notify] [--tint] [--theme NAME|FILE] | doctor | stop | restore-cursor | bench [--monitor NAME] [--class C] [-n N]");
             Ok(())
         }
     }

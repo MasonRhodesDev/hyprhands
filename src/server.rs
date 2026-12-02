@@ -11,6 +11,7 @@ use crate::a11y::{self, A11y};
 use crate::config::Config;
 use crate::cursor::RobotCursor;
 use crate::hypr::{self, EventHub, Instance, Monitor};
+use crate::keyboards::{self, Evdev, KeySource};
 use crate::keymap;
 use crate::notify::{Lasts, Notifier};
 use crate::overlay::{self, Overlay};
@@ -21,10 +22,12 @@ use crate::wl::Wl;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_TOLERANCE: f64 = 64.0;
+pub const DEFAULT_RESUME_IDLE: u64 = 5;
 const CURSOR_POLL: Duration = Duration::from_millis(100);
 const LAUNCH_WAIT: Duration = Duration::from_secs(10);
 const CLICK_SETTLE: Duration = Duration::from_millis(20);
@@ -39,6 +42,7 @@ pub fn stop_file() -> PathBuf {
 /// / `--no-notify`), and a tint over every monitor of the seat only on request (`--tint`).
 pub struct Options {
     pub tolerance: f64,
+    pub resume_idle: Option<Duration>,
     pub overlay: bool,
     pub notify: bool,
     pub tint: bool,
@@ -46,7 +50,14 @@ pub struct Options {
     pub theme: String,
 }
 
-/// Tells the owner, once, that hyprhands has stopped taking input, and why.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Driving,
+    Paused,
+    Stopped,
+}
+
+/// Tells the owner when hyprhands is driving, paused for them, or stopped, and why.
 struct Feedback {
     /// The driven monitor's overlay.
     overlay: Option<overlay::Remote>,
@@ -54,21 +65,71 @@ struct Feedback {
     seat: Vec<overlay::Remote>,
     notifier: Notifier,
     monitor: String,
-    announced: std::sync::atomic::AtomicBool,
+    phase: Mutex<Phase>,
 }
 
 impl Feedback {
-    fn stopped(&self, reason: &str) {
-        if self.announced.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
+    fn mode(&self, mode: overlay::Mode, caption: Option<String>) {
         for o in &self.seat {
-            o.mode(overlay::Mode::Stopped);
+            o.mode(mode);
         }
         if let Some(o) = &self.overlay {
-            o.mode(overlay::Mode::Stopped);
-            o.caption(format!("stopped: {reason}"));
+            o.mode(mode);
+            if let Some(c) = caption {
+                o.caption(c);
+            }
         }
+    }
+
+    fn driving(&self) {
+        self.notifier.show(
+            &format!("hyprhands is driving {}", self.monitor),
+            "Move the mouse, press a key, or switch monitors to pause it; `hyprhands stop` stops it.",
+            Lasts::Session,
+        );
+    }
+
+    fn sync(&self, takeover: &Mutex<Takeover>, cursor: Option<(f64, f64)>) {
+        let mut phase = self.phase.lock().unwrap();
+        if *phase == Phase::Stopped {
+            return;
+        }
+        if stop_file().exists() {
+            *phase = Phase::Stopped;
+            self.stop("the panic file exists");
+            return;
+        }
+        let mut t = takeover.lock().unwrap();
+        if *phase == Phase::Paused && t.try_resume(cursor, Instant::now()) {
+            *phase = Phase::Driving;
+            self.mode(overlay::Mode::Driving, Some("resumed: you went idle".into()));
+            self.driving();
+            return;
+        }
+        let Some(reason) = t.reason() else { return };
+        if *phase != Phase::Driving {
+            return;
+        }
+        match t.idle() {
+            Some(idle) => {
+                *phase = Phase::Paused;
+                let after = idle.as_secs();
+                self.mode(overlay::Mode::Stopped, Some(format!("paused: {reason}")));
+                self.notifier.show(
+                    &format!("hyprhands paused on {}", self.monitor),
+                    &format!("{reason}. Idle {after} s to hand it back."),
+                    Lasts::Session,
+                );
+            }
+            None => {
+                *phase = Phase::Stopped;
+                self.stop(reason);
+            }
+        }
+    }
+
+    fn stop(&self, reason: &str) {
+        self.mode(overlay::Mode::Stopped, Some(format!("stopped: {reason}")));
         self.notifier.show(&format!("hyprhands stopped on {}", self.monitor), reason, Lasts::For(10_000));
     }
 }
@@ -92,6 +153,7 @@ pub struct Server {
     /// Dropped last-but-one: puts the owner's cursor back.
     _cursor: Option<RobotCursor>,
     feedback: Arc<Feedback>,
+    keyboards: Arc<AtomicUsize>,
 }
 
 impl Server {
@@ -108,7 +170,7 @@ impl Server {
         .ok_or_else(|| anyhow!("no monitor {monitor:?}; have {:?}", monitors.iter().map(|m| &m.name).collect::<Vec<_>>()))?;
         let config = Config::load(&hypr)?;
         let _ = std::fs::remove_file(stop_file()); // a press from an earlier session does not stop this one
-        let mut t = Takeover::new(opts.tolerance);
+        let mut t = Takeover::new(opts.tolerance, opts.resume_idle);
         t.baseline(hypr.cursor()?);
         let takeover = Arc::new(Mutex::new(t));
         // Feedback is best effort: a session without an overlay or notifications still works.
@@ -138,30 +200,52 @@ impl Server {
             seat: seat.iter().map(Overlay::remote).collect(),
             notifier,
             monitor: monitor.name.clone(),
-            announced: false.into(),
+            phase: Mutex::new(Phase::Driving),
         });
-        feedback.notifier.show(
-            &format!("hyprhands is driving {}", monitor.name),
-            "Move the mouse or switch monitors to take over; `hyprhands stop` stops it.",
-            Lasts::Session,
-        );
-        let server = Self { hypr, wl, hub, monitor, config, takeover, a11y: A11y::connect().ok(), claimed: None, overlay, _seat: seat, _cursor: cursor, feedback };
+        feedback.driving();
+        let server = Self {
+            hypr,
+            wl,
+            hub,
+            monitor,
+            config,
+            takeover,
+            a11y: A11y::connect().ok(),
+            claimed: None,
+            overlay,
+            _seat: seat,
+            _cursor: cursor,
+            feedback,
+            keyboards: Arc::new(AtomicUsize::new(0)),
+        };
         server.watch();
         Ok(server)
     }
 
-    /// Two watchers feed the takeover state between requests: the cursor, polled over the request
-    /// socket, and the focused monitor, from the event stream.
+    /// Three watchers feed the takeover state between requests: the keyboards, read from evdev, the
+    /// cursor, polled over the request socket, and the focused monitor, from the event stream.
     fn watch(&self) {
+        let (seat, fb, readable) = (
+            self.takeover.clone(),
+            self.feedback.clone(),
+            self.keyboards.clone(),
+        );
+        let mut source = Evdev::open();
+        readable.store(source.readable(), Ordering::Relaxed);
+        std::thread::spawn(move || {
+            loop {
+                keyboards::pump(&mut source, &seat, CURSOR_POLL);
+                readable.store(source.readable(), Ordering::Relaxed);
+                fb.sync(&seat, None);
+            }
+        });
         let (hypr, seat, fb) = (self.hypr.clone(), self.takeover.clone(), self.feedback.clone());
         std::thread::spawn(move || loop {
-            if let Ok(pos) = hypr.cursor() {
+            let cursor = hypr.cursor().ok();
+            if let Some(pos) = cursor {
                 seat.lock().unwrap().cursor_seen(pos, Instant::now());
             }
-            let reason = if stop_file().exists() { Some("the panic file exists".to_owned()) } else { seat.lock().unwrap().reason().map(str::to_owned) };
-            if let Some(r) = reason {
-                fb.stopped(&r);
-            }
+            fb.sync(&seat, cursor);
             std::thread::sleep(CURSOR_POLL);
         });
         let (events, seat, driven, fb) = (self.hub.subscribe(), self.takeover.clone(), self.monitor.name.clone(), self.feedback.clone());
@@ -169,11 +253,8 @@ impl Server {
             for (name, data) in events {
                 if name == "focusedmon" {
                     let focused = data.split(',').next().unwrap_or_default();
-                    let mut t = seat.lock().unwrap();
-                    t.focused_monitor(focused, &driven, Instant::now());
-                    if let Some(r) = t.reason() {
-                        fb.stopped(r);
-                    }
+                    seat.lock().unwrap().focused_monitor(focused, &driven, Instant::now());
+                    fb.sync(&seat, None);
                 }
             }
         });
@@ -191,7 +272,17 @@ impl Server {
         if stop_file().exists() {
             return Some("stopped: the panic file exists".into());
         }
-        self.takeover.lock().unwrap().reason().map(str::to_owned)
+        let t = self.takeover.lock().unwrap();
+        let reason = t.reason()?;
+        Some(match t.idle() {
+            Some(idle) => format!("paused: {reason}; it resumes after {} s without your input", idle.as_secs()),
+            None => reason.to_owned(),
+        })
+    }
+
+    fn paused(&self) -> bool {
+        let t = self.takeover.lock().unwrap();
+        t.reason().is_some() && t.resumable() && !stop_file().exists()
     }
 
     fn window(&self) -> Result<Option<Value>> {
@@ -234,7 +325,7 @@ impl Server {
         }
         match op {
             "hello" => Ok((
-                json!({"monitor": self.monitor, "outputs": self.wl.output_names(), "instance": self.hypr.signature(), "a11y": self.a11y.is_some()}),
+                json!({"monitor": self.monitor, "outputs": self.wl.output_names(), "instance": self.hypr.signature(), "a11y": self.a11y.is_some(), "keyboards": self.keyboards.load(Ordering::Relaxed)}),
                 None,
             )),
             "state" => Ok((
@@ -242,6 +333,7 @@ impl Server {
                     "window": self.window()?,
                     "cursor": self.hypr.cursor().map(|c| self.to_local(c)).ok(),
                     "takeover": self.refused(),
+                    "paused": self.paused(),
                 }),
                 None,
             )),
@@ -523,7 +615,7 @@ pub fn target<'a>(win: &'a Value, monitor: &Monitor) -> a11y::Target<'a> {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        if !self.feedback.announced.load(std::sync::atomic::Ordering::SeqCst) {
+        if *self.feedback.phase.lock().unwrap() != Phase::Stopped {
             self.feedback.notifier.show(&format!("hyprhands is done with {}", self.monitor.name), "The session ended.", Lasts::For(3000));
         }
     }

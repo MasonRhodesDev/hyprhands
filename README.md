@@ -27,9 +27,12 @@ person at the desk what it is doing.</sub>
 
 ![The agent is clicking in a calculator; the owner moves the mouse, and the tape turns red with the caption "stopped: owner took over"](assets/demo/takeover.webp)
 
-- **Grab the mouse and it stops.** If the pointer drifts more than 64 px from where hyprhands
-  left it, or focus moves to another monitor, the session latches stopped and refuses every
-  later input. `hyprhands stop` does the same from a terminal.
+- **Grab the mouse and it pauses.** If the pointer drifts more than 64 px from where hyprhands
+  left it, a key is pressed on a keyboard hyprhands can read, or focus moves to another
+  monitor, the session pauses: the overlay turns to barrier tape with a "paused" caption, a
+  notification says why, and every input is refused. Once you have been idle for 5 seconds it
+  takes a fresh baseline and resumes. `--resume-idle SECS` changes the wait, and `0` keeps the
+  old behaviour of stopping for good. `hyprhands stop` always ends the session outright.
 - **It is always obvious.** While a session drives a monitor you get a marching tape frame, a
   robot badge on your cursor, a ripple at every click, a caption saying what it is doing, and
   one desktop notification. All of it is click-through and disappears with the process.
@@ -90,6 +93,7 @@ Run it on another machine by swapping the command for `["ssh", "my-desktop", "hy
 ```
 hyprhands serve [--monitor NAME]    the protocol on stdio (requests below)
           [--tolerance PX]          how far the pointer may drift before it counts as you (64)
+          [--resume-idle SECS]      idle time after a takeover before it hands the seat back, 0 to stop for good (5)
           [--theme NAME|FILE]       overlay look: construction (default) or adaptive
           [--no-overlay] [--no-notify] [--tint]
 hyprhands doctor                    what this session can and cannot do
