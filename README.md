@@ -105,7 +105,7 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 |---|---|
 | `hello`, `state` | the driven monitor; the agent's window, the cursor, and whether you took over |
 | `screenshot` | `region` optional; replies with QOI bytes |
-| `tree` | the accessibility tree as XML; `text: true` adds the visible lines |
+| `tree` | the accessibility tree as XML, each node with actions carrying a `ref`; `text: true` adds the visible lines |
 | `config` | your loaded binds and keyboard options |
 | `find_window` | a window's address by `class` |
 | `move`, `click`, `scroll` | `x`, `y` in the monitor's logical px; `button`, `notches` |
@@ -113,6 +113,7 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | `type` | any Unicode `text` |
 | `launch`, `spawn` | an `argv`; `launch` waits for its window |
 | `focus`, `bring` | a window by `address`; `bring` moves it to the driven monitor |
+| `action` | an AT-SPI action by `name` (`click`, `press`, ...) on the node whose `ref` the tree gave; replies `accepted` |
 
 Every input request takes an optional `caption`, shown on screen while it runs.
 `src/proto.rs` and `src/server.rs` are the reference.
