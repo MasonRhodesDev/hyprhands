@@ -19,12 +19,13 @@ use atspi::{AccessibilityConnection, CoordType, Interface, ObjectRefOwned, State
 use futures_util::future::join_all;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
-use zbus::{fdo::DBusProxy, names::BusName, proxy::CacheProperties};
+use zbus::{fdo::DBusProxy, names::BusName, proxy::CacheProperties, zvariant::ObjectPath};
 
 pub const NODE_CAP: usize = 3000;
 pub const TIME_CAP: Duration = Duration::from_millis(1500);
 const TEXT_CHARS: i32 = 500;
 const EXTENT_SANITY: i32 = 20000;
+const ACTION_WAIT: Duration = Duration::from_secs(2);
 
 const NS_STATE: &str = "https://accessibility.ubuntu.example.org/ns/state";
 const NS_ATTRIBUTES: &str = "https://accessibility.ubuntu.example.org/ns/attributes";
@@ -54,6 +55,7 @@ pub struct Node {
     /// x, y, w, h in the driven monitor's logical space; only for a showing, visible element.
     pub frame: Option<[f64; 4]>,
     pub actions: Vec<(String, String)>,
+    pub reference: Option<String>,
     pub attributes: Vec<(&'static str, String)>,
     pub text: String,
     pub children: Vec<usize>,
@@ -159,6 +161,51 @@ fn scrub(node: &mut Node) {
     }
 }
 
+pub fn node_ref(bus: &str, path: &str) -> String {
+    format!("{bus}{path}")
+}
+
+fn split_ref(reference: &str) -> Option<(&str, &str)> {
+    let (bus, path) = reference.split_at(reference.find('/')?);
+    BusName::try_from(bus).ok()?;
+    ObjectPath::try_from(path).ok()?;
+    Some((bus, path))
+}
+
+fn listed(action: &str) -> bool {
+    !action.is_empty()
+        && action
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn action_index<'a>(names: impl IntoIterator<Item = &'a str>, wanted: &str) -> Option<i32> {
+    if !listed(wanted) {
+        return None;
+    }
+    names
+        .into_iter()
+        .position(|n| n == wanted)
+        .and_then(|i| i32::try_from(i).ok())
+}
+
+fn owned_by(owner: Option<u32>, agent: u32) -> Result<()> {
+    match owner {
+        Some(pid) if pid == agent => Ok(()),
+        Some(pid) => Err(anyhow!(
+            "that node belongs to process {pid}, not the agent's window (process {agent})"
+        )),
+        None => Err(anyhow!("the node's app is no longer on the bus")),
+    }
+}
+
+pub fn lost_bus(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<zbus::Error>(),
+        Some(zbus::Error::InputOutput(_) | zbus::Error::Handshake(_))
+    )
+}
+
 fn rescale(frame: &mut Option<[f64; 4]>, origin: (f64, f64), k: f64) {
     if let Some([x, y, w, h]) = frame {
         *frame = Some([
@@ -198,6 +245,58 @@ impl A11y {
 
     pub fn tree(&self, target: &Target) -> Result<Tree> {
         zbus::block_on(self.walk(target, Instant::now() + TIME_CAP))
+    }
+
+    pub fn claim(&self, reference: &str, agent_pid: u32) -> Result<String> {
+        let (bus, path) =
+            split_ref(reference).ok_or_else(|| anyhow!("{reference:?} is not a node ref"))?;
+        zbus::block_on(async {
+            let deadline = Instant::now() + ACTION_WAIT;
+            let dbus = DBusProxy::new(&self.conn).await?;
+            let owner = before(
+                deadline,
+                dbus.get_connection_unix_process_id(BusName::try_from(bus.to_owned())?),
+            )
+            .await
+            .ok_or_else(|| anyhow!("the bus did not answer"))?
+            .ok();
+            owned_by(owner, agent_pid)?;
+            let node = AccessibleProxy::builder(&self.conn)
+                .destination(bus.to_owned())?
+                .path(path.to_owned())?
+                .cache_properties(CacheProperties::No)
+                .build()
+                .await?;
+            Ok(before(deadline, node.name())
+                .await
+                .and_then(Result::ok)
+                .unwrap_or_default())
+        })
+    }
+
+    pub fn act(&self, reference: &str, name: &str) -> Result<bool> {
+        let (bus, path) =
+            split_ref(reference).ok_or_else(|| anyhow!("{reference:?} is not a node ref"))?;
+        zbus::block_on(async {
+            let deadline = Instant::now() + ACTION_WAIT;
+            let proxy = ActionProxy::builder(&self.conn)
+                .destination(bus.to_owned())?
+                .path(path.to_owned())?
+                .cache_properties(CacheProperties::No)
+                .build()
+                .await?;
+            let actions = before(deadline, proxy.get_actions())
+                .await
+                .ok_or_else(|| anyhow!("the app did not answer"))??;
+            let index =
+                action_index(actions.iter().map(|a| a.name.as_str()), name).ok_or_else(|| {
+                    let offered: Vec<&str> = actions.iter().map(|a| a.name.as_str()).collect();
+                    anyhow!("the node has no action {name:?}; it offers {offered:?}")
+                })?;
+            Ok(before(deadline, proxy.do_action(index))
+                .await
+                .ok_or_else(|| anyhow!("the app did not answer"))??)
+        })
     }
 
     async fn accessible(&self, at: &ObjectRefOwned) -> zbus::Result<AccessibleProxy<'static>> {
@@ -454,12 +553,7 @@ impl A11y {
                 .await
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|a| {
-                    !a.name.is_empty()
-                        && a.name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                })
+                .filter(|a| listed(&a.name))
                 .map(|a| {
                     let desc = if a.description.is_empty() {
                         a.name.clone()
@@ -501,6 +595,7 @@ impl A11y {
             }
         };
         let (frame, actions, text) = futures_util::join!(extents, actions, text);
+        let reference = (!actions.is_empty()).then(|| node_ref(dest.as_str(), path.as_str()));
 
         let attrs = attrs.unwrap_or_default();
         let attributes = ["placeholder", "placeholder-text"]
@@ -519,6 +614,7 @@ impl A11y {
             states,
             frame,
             actions,
+            reference,
             attributes,
             text,
             children: vec![],
@@ -586,6 +682,11 @@ fn write_xml(tree: &Tree, id: usize, root: bool, out: &mut String) {
     }
     for s in &n.states {
         let _ = write!(out, r#" st:{s}="true""#);
+    }
+    if let Some(reference) = &n.reference {
+        out.push_str(" ref=\"");
+        escape(reference, out);
+        out.push('"');
     }
     if let Some([x, y, w, h]) = n.frame {
         let _ = write!(out, r#" cp:screencoord="({x}, {y})" cp:size="({w}, {h})""#);
@@ -689,6 +790,88 @@ mod tests {
         let xml = t.xml();
         assert!(!xml.contains(token));
         assert!(xml.contains(r#"<entry name="Token [redacted]" attr:placeholder="e.g. [redacted]">[redacted]</entry>"#));
+    }
+
+    #[test]
+    fn a_node_ref_names_its_bus_and_path_and_rejects_anything_else() {
+        let reference = node_ref(":1.42", "/org/a11y/atspi/accessible/7");
+        assert_eq!(reference, ":1.42/org/a11y/atspi/accessible/7");
+        assert_eq!(
+            split_ref(&reference),
+            Some((":1.42", "/org/a11y/atspi/accessible/7"))
+        );
+        assert_eq!(
+            split_ref("org.example.App/root"),
+            Some(("org.example.App", "/root"))
+        );
+        assert_eq!(split_ref(":1.42"), None);
+        assert_eq!(split_ref("/org/a11y"), None);
+        assert_eq!(split_ref(":1.42/bad path"), None);
+        assert_eq!(split_ref(":1.42/trailing/"), None);
+    }
+
+    #[test]
+    fn an_action_is_found_by_its_index_among_all_the_node_offers() {
+        let offered = ["", "do default", "click", "showContextMenu"];
+        assert_eq!(action_index(offered, "click"), Some(2));
+        assert_eq!(action_index(offered, "showContextMenu"), Some(3));
+        assert_eq!(action_index(offered, "press"), None);
+    }
+
+    #[test]
+    fn only_a_named_action_the_tree_could_list_is_found() {
+        let offered = ["", "do default", "click"];
+        assert_eq!(action_index(offered, ""), None);
+        assert_eq!(action_index(offered, "do default"), None);
+        assert_eq!(action_index(offered, "click"), Some(2));
+    }
+
+    #[test]
+    fn a_node_in_another_app_is_refused() {
+        assert!(owned_by(Some(4242), 4242).is_ok());
+        let err = owned_by(Some(1000), 4242).unwrap_err().to_string();
+        assert!(err.contains("1000") && err.contains("4242"), "{err}");
+        assert!(owned_by(None, 4242).is_err());
+    }
+
+    #[test]
+    fn only_a_broken_connection_counts_as_a_lost_bus() {
+        let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(lost_bus(&anyhow::Error::from(zbus::Error::InputOutput(
+            broken.into()
+        ))));
+        assert!(!lost_bus(&anyhow!("the node has no action \"press\"")));
+        assert!(!lost_bus(&anyhow::Error::from(
+            zbus::Error::MissingParameter("x")
+        )));
+    }
+
+    #[test]
+    fn xml_gives_a_ref_to_each_node_with_actions() {
+        let mut t = Tree::empty();
+        t.push(
+            0,
+            Node {
+                role: "push-button".into(),
+                name: "New Tab".into(),
+                actions: vec![("press".into(), "press".into())],
+                reference: Some(node_ref(":1.9", "/org/a11y/atspi/accessible/3")),
+                ..Default::default()
+            },
+        );
+        t.push(
+            0,
+            Node {
+                role: "label".into(),
+                name: "Tabs".into(),
+                ..Default::default()
+            },
+        );
+        let xml = t.xml();
+        assert!(xml.contains(
+            r#"<push-button name="New Tab" ref=":1.9/org/a11y/atspi/accessible/3" act:press_desc="press" />"#
+        ));
+        assert!(xml.contains(r#"<label name="Tabs" />"#));
     }
 
     #[test]
