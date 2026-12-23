@@ -169,7 +169,7 @@ While a session drives, the screen gets a tape frame and a caption, hidden for e
 machands watches the owner's own mouse and keyboard events all the time (it tags its own). One
 latches the session in flight for good, and refuses every other call until 5 seconds pass
 without the owner. Input is also refused while the stop file exists, while the screen is locked,
-for combos bound in AeroSpace, and when the takeover watch is not running. Typing, bare keys and
+and when the takeover watch is not running. Typing, bare keys and
 setting a value are refused while macOS secure input is on, and password fields are never read
 or written, so a password or Touch ID prompt is always the owner's.
 

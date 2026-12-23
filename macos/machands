@@ -276,7 +276,7 @@ TOOLS = [
     },
     {
         "name": "key",
-        "description": "Press a key combo such as cmd+space, return, escape, cmd+shift+t, tab. Combos bound in AeroSpace are refused.",
+        "description": "Press a key combo such as cmd+space, return, escape, cmd+shift+t, tab.",
         "inputSchema": {"type": "object", "properties": {"combo": {"type": "string"}}, "required": ["combo"]},
     },
     {

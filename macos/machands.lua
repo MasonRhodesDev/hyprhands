@@ -25,7 +25,6 @@ local TYPE_CHUNK = 8
 local TYPE_MAX = 20000
 local MAX_CLICKS = 3
 local JOB_TTL = 120
-local BINDS_TTL = 60
 
 local sessions = {}
 local refs = {}
@@ -41,9 +40,6 @@ local watcher = nil
 local guardTimer = nil
 local ownerAt = 0
 local agentCursor = { x = -1e6, y = -1e6 }
-local bindsCache = {}
-local bindsAt = -1e9
-local bindsLoading = false
 
 local function now()
   return hs.timer.secondsSinceEpoch()
@@ -128,14 +124,6 @@ local function canonicalKey(k)
   return KEY_NAMES[k] or k
 end
 
-local function comboKey(mods, key)
-  local all = {}
-  for _, m in ipairs(mods) do all[#all + 1] = m end
-  table.sort(all)
-  all[#all + 1] = key
-  return table.concat(all, "+")
-end
-
 local function parseCombo(combo, sep)
   if type(combo) ~= "string" or combo == "" then error("no key combo given") end
   local parts = {}
@@ -157,33 +145,6 @@ local function parseCombo(combo, sep)
     mods[#mods + 1] = name
   end
   return mods, canonicalKey(key)
-end
-
-local function refreshBinds()
-  if bindsLoading or now() - bindsAt < BINDS_TTL then return end
-  bindsLoading = true
-  local task = hs.task.new("/bin/zsh", function(code, out)
-    bindsLoading = false
-    bindsAt = now()
-    if code ~= 0 or not out or #out == 0 then return end
-    local ok, decoded = pcall(json.decode, out)
-    if not ok or type(decoded) ~= "table" then return end
-    local binds = {}
-    for combo, action in pairs(decoded) do
-      local okParse, mods, key = pcall(parseCombo, combo, "-")
-      if okParse then
-        binds[comboKey(mods, key)] = type(action) == "table" and table.concat(action, "; ") or tostring(action)
-      end
-    end
-    bindsCache = binds
-  end, { "-lc", "aerospace config --get mode.main.binding --json 2>/dev/null" })
-  if not task or not task:start() then bindsLoading = false end
-end
-
-local function bindCount()
-  local n = 0
-  for _ in pairs(bindsCache) do n = n + 1 end
-  return n
 end
 
 local function drawOverlay(screen)
@@ -546,8 +507,6 @@ end
 
 local function key(s, combo)
   local mods, k = parseCombo(combo, "+")
-  local bound = bindsCache[comboKey(mods, k)]
-  if bound then error("refused: " .. combo .. " is an AeroSpace bind (" .. bound .. ")") end
   if not hs.keycodes.map[k] then error("no key named " .. k) end
   local d = hs.eventtap.event.newKeyEvent(mods, k, true)
   local u = hs.eventtap.event.newKeyEvent(mods, k, false)
@@ -592,7 +551,6 @@ local ops = {}
 function ops.hello(req)
   ensureStateDir()
   armWatcher()
-  refreshBinds()
   local screen = screenNamed(req.monitor)
   if not screen then error("no monitor " .. tostring(req.monitor)) end
   local id = newId("s")
@@ -606,7 +564,7 @@ function ops.hello(req)
   return {
     session = id, monitor = monitorOf(screen), a11y = hs.accessibilityState(false),
     screen_recording = hs.screenRecordingState(false), locked = screenLocked(),
-    stop_file = exists(STOP_FILE), binds = bindCount(), watching = watcherLive(),
+    stop_file = exists(STOP_FILE), watching = watcherLive(),
     version = M.VERSION, platform = "macos",
   }
 end
@@ -858,12 +816,11 @@ function ops.result(req)
 end
 
 function ops.doctor()
-  refreshBinds()
   return {
     version = M.VERSION, hammerspoon = hs.processInfo.version,
     a11y = hs.accessibilityState(false), screen_recording = hs.screenRecordingState(false),
     locked = screenLocked(), stop_file = exists(STOP_FILE), sessions = liveSessions(),
-    screens = hs.fnutils.map(hs.screen.allScreens(), monitorOf), binds = bindCount(),
+    screens = hs.fnutils.map(hs.screen.allScreens(), monitorOf),
     watching = watcherLive(), secure_input = hs.eventtap.isSecureInputEnabled(),
   }
 end
@@ -911,7 +868,6 @@ end
 function M.start()
   hs.axuielement.systemWideElement():setTimeout(AX_TIMEOUT)
   armWatcher()
-  refreshBinds()
   if guardTimer then guardTimer:stop() end
   guardTimer = hs.timer.doEvery(2, guard)
 end
