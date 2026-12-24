@@ -107,11 +107,50 @@ local function after(delay, fn)
   return timer
 end
 
+local front = {}
+
+local function resetFront()
+  front.queue, front.landed, front.busyUntil, front.asked, front.longestWait = {}, {}, 0, 0, 0
+end
+
+resetFront()
+
+local function movesFocus(event)
+  return event.key == "return" or event.key == "tab" or event.text == "\t" or event.text == "\r"
+end
+
+local function handleQueue()
+  while #front.queue > 0 and mac.clock >= front.busyUntil do
+    local event = table.remove(front.queue, 1)
+    front.landed[#front.landed + 1] = { key = event.key, text = event.text, secure = mac.secure }
+    if mac.handling and movesFocus(event) then
+      front.busyUntil = mac.clock + mac.handling
+      after(mac.handling, function()
+        mac.secure = mac.passwordNext == true
+        handleQueue()
+      end)
+    end
+  end
+end
+
+local function answer(element)
+  front.asked = front.asked + 1
+  if mac.noAccessibility then return false end
+  local wait = math.min(math.max(0, front.busyUntil - mac.clock), element.timeout or 0.25)
+  front.longestWait = math.max(front.longestWait, wait)
+  mac.clock = mac.clock + wait
+  return mac.clock >= front.busyUntil
+end
+
 local function deliver()
   while #dispatched > 0 do
     local event = table.remove(dispatched, 1)
     for _, tap in ipairs(taps) do
       if tap.enabled and not mac.tapsBlind and tap.watches[event.kind] then tap.fn(event) end
+    end
+    if event.kind == "keyDown" and event.key then
+      front.queue[#front.queue + 1] = event
+      handleQueue()
     end
   end
 end
@@ -191,13 +230,14 @@ function tapMethods:isEnabled() return self.enabled end
 local elementMethods = {}
 elementMethods.__index = elementMethods
 function elementMethods:attributeValue(name)
+  if self.inApp and not answer(self) then return nil, "Messaging failed" end
   if self.errors[name] then return nil, self.errors[name] end
   return self.attributes[name]
 end
 function elementMethods:setAttributeValue(name, value) self.attributes[name] = value return self end
 function elementMethods:actionNames() return { "AXPress" } end
 function elementMethods:performAction() return self end
-function elementMethods:setTimeout() return self end
+function elementMethods:setTimeout(seconds) self.timeout = seconds return self end
 
 local function newElement(attributes)
   return setmetatable({ attributes = attributes, errors = {} }, elementMethods)
@@ -206,6 +246,8 @@ end
 local field = newElement({ AXRole = "AXTextField", AXTitle = "Account", AXValue = "hunter2" })
 local appElement = newElement({ AXRole = "AXApplication", AXTitle = "App", AXChildren = { field } })
 local systemElement = newElement({ AXFocusedUIElement = field })
+appElement.attributes.AXFocusedUIElement = field
+appElement.inApp, field.inApp = true, true
 
 local screen = {}
 function screen:fullFrame() return { x = 0, y = 0, w = 1440, h = 900 } end
@@ -318,6 +360,7 @@ local commands = {}
 function commands.load(path)
   for _, tap in ipairs(taps) do tap:stop() end
   timers, taps, frames, dispatched = {}, {}, {}, {}
+  resetFront()
   Machands = dofile(path)
 end
 
@@ -325,6 +368,13 @@ function commands.call(body) return Machands.call(body) end
 function commands.advance(seconds) advance(seconds) end
 function commands.clock() return mac.clock end
 function commands.set(name, value) mac[name] = value end
+function commands.front() return front end
+function commands.reset_front() resetFront() end
+function commands.stall(seconds)
+  front.busyUntil = mac.clock + seconds
+  after(seconds + 0.01, handleQueue)
+end
+function commands.focused_element(present) appElement.attributes.AXFocusedUIElement = present and field or nil end
 function commands.tap_off() for _, tap in ipairs(taps) do tap:stop() end end
 function commands.subrole(value, err)
   field.attributes.AXSubrole = value

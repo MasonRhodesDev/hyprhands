@@ -25,6 +25,10 @@ local TYPE_PACE = 0.003
 local TYPE_COST = 0.005
 local TYPE_SECONDS = 24
 local FOCUS_SETTLE = 0.2
+local ANSWERS_NEEDED = 2
+local ANSWER_TIMEOUT = 0.05
+local ANSWER_GAP = 0.03
+local ANSWER_LIMIT = 3
 local CLIENT_GONE = 3
 local MAX_CLICKS = 3
 local JOB_TTL = 120
@@ -46,6 +50,7 @@ local watcher = nil
 local guardTimer = nil
 local cooloff = { since = 0, why = "" }
 local focusMovedAt = 0
+local focusMoving = false
 local agentCursor = { x = -1e6, y = -1e6 }
 local ownerMods = {}
 
@@ -544,6 +549,7 @@ end
 
 local function focusMayMove()
   focusMovedAt = now()
+  focusMoving = true
 end
 
 local function click(s, x, y, button, count)
@@ -605,6 +611,41 @@ local function typeChar(s, ch)
   post(d)
   post(u)
   if string.find(ch, "%c") then focusMayMove() end
+end
+
+local function pause(s, job, delay)
+  hs.coroutineApplicationYield(delay)
+  if not stillTyping(job) then error("the typing stopped: " .. job.ended) end
+  refuseInput(s, job)
+end
+
+local function frontAppAnswers()
+  local app = hs.application.frontmostApplication()
+  local root = app and hs.axuielement.applicationElement(app)
+  if not root then return false end
+  root:setTimeout(ANSWER_TIMEOUT)
+  local el, err = root:attributeValue("AXFocusedUIElement")
+  if err and err ~= NO_SUCH_ATTRIBUTE then return false end
+  if not el then return true end
+  el:setTimeout(ANSWER_TIMEOUT)
+  local subrole, unread = subroleOf(el)
+  if subrole == PASSWORD_FIELD then error("refused: a password field has the keyboard, and it is the owner's") end
+  return not unread
+end
+
+local function focusSettled(s, job)
+  pause(s, job, math.max(TYPE_PACE, focusMovedAt + FOCUS_SETTLE - now()))
+  local deadline = now() + ANSWER_LIMIT
+  local answers = 0
+  while true do
+    answers = frontAppAnswers() and answers + 1 or 0
+    if answers == ANSWERS_NEEDED then break end
+    if now() > deadline then return false end
+    pause(s, job, ANSWER_GAP)
+  end
+  refuseInput(s, job)
+  focusMoving = false
+  return true
 end
 
 local function startJob(work, typist)
@@ -847,18 +888,24 @@ function ops.type(req)
   local length = utf8.len(text)
   if length == nil then error("text is not valid UTF-8") end
   local _, breaks = string.gsub(text, "%c", "")
-  local seconds = length * TYPE_COST + breaks * FOCUS_SETTLE
+  local seconds = length * TYPE_COST + breaks * (FOCUS_SETTLE + ANSWER_GAP)
   if seconds > TYPE_SECONDS then
     error(string.format("text needs about %.0fs to type and the limit is %ds; send it in parts", seconds, TYPE_SECONDS))
   end
   refuseInput(s)
   return startJob(function(job)
     typing = job
+    local typed = 0
     for _, code in utf8.codes(text) do
-      hs.coroutineApplicationYield(math.max(TYPE_PACE, focusMovedAt + FOCUS_SETTLE - now()))
-      if not stillTyping(job) then error("the typing stopped: " .. job.ended) end
-      refuseInput(s, job)
+      if not focusMoving then
+        pause(s, job, TYPE_PACE)
+      elseif not focusSettled(s, job) then
+        error(string.format(
+          "the typing stopped after %d of %d characters: the app in front did not answer for %ds, so the focus is unknown",
+          typed, length, ANSWER_LIMIT))
+      end
       typeChar(s, utf8.char(code))
+      typed = typed + 1
     end
     return { typed = length }
   end, s)
