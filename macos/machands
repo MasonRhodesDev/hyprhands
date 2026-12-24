@@ -84,8 +84,9 @@ def raw_call(req):
 
 def hung_up(stream):
     poller = select.poll()
-    poller.register(stream, 0)
-    return bool(poller.poll(0))
+    poller.register(stream, select.POLLOUT)
+    gone = select.POLLHUP | select.POLLERR | select.POLLNVAL
+    return any(event & gone for _, event in poller.poll(0))
 
 
 def finish_job(op, job, listener):
@@ -354,7 +355,7 @@ TOOLS = [
 
 
 def run_tool(name, args):
-    with Session("mcp") as s:
+    with Session("mcp", listener=sys.stdout) as s:
         if name == "screenshot":
             reply = s("screenshot", format="jpeg", logical=not args.get("native"))
             data = read_and_remove(reply["path"])

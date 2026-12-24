@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import select
 import struct
 import subprocess
 import sys
@@ -15,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 MACOS = HERE.parents[1] / "macos"
 LUA = os.environ.get("LUA", "lua5.4")
 HS_LATENCY = 0.02
+LINUX_POLL = select.poll
 
 sys.dont_write_bytecode = True
 _loader = importlib.machinery.SourceFileLoader("machands", str(MACOS / "machands"))
@@ -56,7 +58,7 @@ class Mac:
             due[1]()
 
     def clock(self):
-        return self.do("look")["clock"]
+        return self.do("clock")
 
     def raw(self, req):
         return json.loads(self.do("call", json.dumps(req)))
@@ -106,9 +108,41 @@ class MacTest(unittest.TestCase):
     def type(self, session, text):
         return self.finish(self.send(session, "type", text=text))
 
+    def when(self, op, action):
+        send = machands.raw_call
+
+        def watched(req):
+            if req["op"] == op:
+                action()
+            return send(req)
+
+        patch = mock.patch.object(machands, "raw_call", watched)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def piped(self, server, sent):
+        read_end, write_end = os.pipe()
+        self.reader, self.writer = os.fdopen(read_end, "rb"), os.fdopen(write_end, "wb")
+        self.addCleanup(self.reader.close)
+        stdin = io.TextIOWrapper(io.BytesIO(sent), encoding="utf-8")
+        with mock.patch.multiple(sys, stdin=stdin, stdout=io.TextIOWrapper(self.writer, encoding="utf-8")):
+            try:
+                server()
+            finally:
+                try:
+                    sys.stdout.close()
+                except BrokenPipeError:
+                    pass
+        return self.reader.read()
+
     def assertRefused(self, reply):
         self.assertFalse(reply["ok"], reply)
         self.assertIn("refused: ", reply["error"])
+
+
+def frames(*requests):
+    bodies = [r if isinstance(r, bytes) else json.dumps(r).encode() for r in requests]
+    return b"".join(struct.pack(">I", len(body)) + body for body in bodies)
 
 
 INPUTS = [
@@ -283,46 +317,14 @@ class OrphanTypingTest(MacTest):
 
 
 class ServeTest(MacTest):
-    def setUp(self):
-        super().setUp()
-        self.replies = []
-
     def serve(self, *requests):
-        frames = io.BytesIO()
-        for request in requests:
-            body = request if isinstance(request, bytes) else json.dumps(request).encode()
-            frames.write(struct.pack(">I", len(body)) + body)
-        frames.seek(0)
-        read_end, write_end = os.pipe()
-        self.reader, writer = os.fdopen(read_end, "rb"), os.fdopen(write_end, "wb")
-        self.addCleanup(self.reader.close)
-        with mock.patch.multiple(
-            sys, stdin=types.SimpleNamespace(buffer=frames), stdout=types.SimpleNamespace(buffer=writer)
-        ):
-            try:
-                machands.serve(None)
-            finally:
-                try:
-                    writer.close()
-                except BrokenPipeError:
-                    pass
-        while True:
-            head = self.reader.read(4)
-            if not head:
-                return self.replies
-            self.replies.append(json.loads(self.reader.read(struct.unpack(">I", head)[0])))
-
-    def when(self, op, action):
-        send = machands.raw_call
-
-        def watched(req):
-            if req["op"] == op:
-                action()
-            return send(req)
-
-        patch = mock.patch.object(machands, "raw_call", watched)
-        patch.start()
-        self.addCleanup(patch.stop)
+        out = self.piped(lambda: machands.serve(None), frames(*requests))
+        replies = []
+        while out:
+            (n,) = struct.unpack(">I", out[:4])
+            replies.append(json.loads(out[4:4 + n]))
+            out = out[4 + n:]
+        return replies
 
     def test_a_timeout_ends_the_typing_and_the_retry_is_whole(self):
         self.mac.set("lag", 0.1)
@@ -344,13 +346,6 @@ class ServeTest(MacTest):
         self.mac.advance(60)
         self.assertRegex(self.mac.typed(), "^A+B{500}$")
         self.assertEqual(self.mac.typed(since=sent[1]), "B" * 500)
-
-    def test_typing_ends_when_nobody_reads_the_replies(self):
-        self.mac.set("lag", 0.05)
-        self.mac.at_time.append((self.mac.clock() + 2, lambda: self.reader.close()))
-        with self.assertRaises((BrokenPipeError, ValueError)):
-            self.serve({"op": "hello"}, {"op": "type", "text": "A" * 400})
-        self.assertLess(len(self.mac.typed()), 50)
 
     def test_a_latched_session_stays_latched_after_a_long_idle(self):
         steps = iter((lambda: self.mac.do("owner", "keyDown"), lambda: self.mac.advance(400)))
@@ -385,10 +380,84 @@ class ServeTest(MacTest):
     def test_a_bad_frame_gets_an_error_and_the_next_one_is_served(self):
         for bad in (b"[]", b"7", b"null", b"not json", b"\xff\xfe\xfd", b"[" * 200000):
             with self.subTest(bad[:8]):
-                self.replies = []
                 refused, state = self.serve(bad, {"op": "state"})
                 self.assertFalse(refused["ok"])
                 self.assertTrue(state["ok"])
+
+
+class MacPoll:
+    def __init__(self):
+        self.real = LINUX_POLL()
+
+    def register(self, stream, mask):
+        if mask:
+            self.real.register(stream, mask)
+
+    def poll(self, timeout):
+        gone = select.POLLHUP | select.POLLERR | select.POLLNVAL
+        return [(fd, select.POLLHUP if event & gone else event) for fd, event in self.real.poll(timeout)]
+
+
+class ListenerTest(MacTest):
+    SERVERS = {
+        "serve": lambda text: (lambda: machands.serve(None), frames({"op": "hello"}, {"op": "type", "text": text})),
+        "mcp": lambda text: (machands.mcp, json.dumps({
+            "id": 1, "method": "tools/call", "params": {"name": "type_text", "arguments": {"text": text}},
+        }).encode() + b"\n"),
+    }
+
+    def each_server(self, check):
+        for server, start in self.SERVERS.items():
+            for system, poll in (("Linux", LINUX_POLL), ("macOS", MacPoll)):
+                for full in (False, True):
+                    with self.subTest(server=server, poll=system, pipe_full=full):
+                        with mock.patch.object(machands.select, "poll", poll):
+                            check(start, full)
+
+    def fill_pipe(self):
+        os.set_blocking(self.writer.fileno(), False)
+        try:
+            while True:
+                self.filled += os.write(self.writer.fileno(), b"x")
+        except BlockingIOError:
+            os.set_blocking(self.writer.fileno(), True)
+
+    def drain_pipe(self):
+        while self.filled:
+            self.filled -= len(os.read(self.reader.fileno(), self.filled))
+
+    def while_typing(self, start, text, full, action):
+        before = len(self.mac.posted())
+        self.filled = 0
+
+        def begin():
+            if full:
+                self.fill_pipe()
+            self.mac.at_time.append((self.mac.clock() + 1, action))
+
+        with mock.patch.object(machands, "raw_call", machands.raw_call):
+            self.when("type", begin)
+            self.when("cancel", lambda: self.reader.closed or self.drain_pipe())
+            try:
+                self.piped(*start(text))
+            except (BrokenPipeError, ValueError):
+                self.assertTrue(self.reader.closed)
+        return self.mac.typed(since=before)
+
+    def test_typing_ends_when_nobody_reads_the_replies(self):
+        def check(start, full):
+            typed = self.while_typing(start, "A" * 4000, full, lambda: self.reader.close())
+            self.assertGreater(len(typed), 0)
+            self.assertLess(len(typed), 400)
+
+        self.each_server(check)
+
+    def test_a_client_that_reads_late_still_gets_its_whole_text(self):
+        def check(start, full):
+            typed = self.while_typing(start, "A" * 1000, full, self.drain_pipe)
+            self.assertEqual(typed, "A" * 1000)
+
+        self.each_server(check)
 
 
 class LatchTest(MacTest):
@@ -436,11 +505,8 @@ class PasswordFieldTest(MacTest):
 
 class McpTest(MacTest):
     def talk(self, *lines):
-        out = io.StringIO()
-        stdin = io.TextIOWrapper(io.BytesIO(b"".join(line + b"\n" for line in lines)), encoding="utf-8")
-        with mock.patch.multiple(sys, stdin=stdin, stdout=out):
-            machands.mcp()
-        return [json.loads(line) for line in out.getvalue().splitlines()]
+        out = self.piped(machands.mcp, b"".join(line + b"\n" for line in lines))
+        return [json.loads(line) for line in out.splitlines()]
 
     def test_a_bad_message_does_not_end_the_server(self):
         ping = b'{"jsonrpc":"2.0","id":9,"method":"ping"}'

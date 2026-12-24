@@ -293,6 +293,7 @@ end
 
 function commands.call(body) return Machands.call(body) end
 function commands.advance(seconds) advance(seconds) end
+function commands.clock() return mac.clock end
 function commands.set(name, value) mac[name] = value end
 function commands.tap_off() for _, tap in ipairs(taps) do tap:stop() end end
 function commands.subrole(value, err)
@@ -309,7 +310,7 @@ end
 function commands.look()
   local shown = 0
   for _ in pairs(frames) do shown = shown + 1 end
-  return { clock = mac.clock, posted = posted, frames = shown, field = field.attributes.AXValue }
+  return { posted = posted, frames = shown, field = field.attributes.AXValue }
 end
 
 for line in io.lines() do

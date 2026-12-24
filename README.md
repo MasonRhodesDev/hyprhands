@@ -170,6 +170,11 @@ machands mcp                      an MCP server on stdio (screenshot, click, typ
 machands stop | resume            refuse all input until resume
 ```
 
+`serve` uses the same framing and most of the same request names as `hyprhands serve`, but not every
+request matches. `launch` and `spawn` take an `app` name with an optional `url` and `args` instead
+of an `argv`, and neither waits for a window. `tree` replies with a list of `nodes` instead of XML.
+`screenshot` replies with JPEG or PNG and ignores `region`. There is no `config` or `action`.
+
 Coordinates are logical points of the driven screen. The tree comes back as a flat list of AX
 nodes with ids that `press` (AXPress) and the `ax_*` requests act on, valid for the last two trees.
 While a session drives, the screen gets a tape frame and a caption, hidden for every capture.
@@ -179,7 +184,8 @@ key, modifier, click, or scroll counts, and so does a pointer move that ends mor
 from where the agent left the pointer. An owner event latches every open session for good: it can
 still look, but its input is refused until the client starts a new session. Input from any session
 is refused until 5 seconds pass without the owner. The same 5 seconds apply after the watch was
-off, which includes the moment `machands.lua` loads. A session that Hammerspoon forgets in a
+off, which includes the moment `machands.lua` loads. They do not apply when macOS switches the watch
+off and Hammerspoon turns it on again by itself, because machands is not told. A session that Hammerspoon forgets in a
 config reload comes back latched, so restart `serve` after a reload.
 
 All input is also refused while the stop file exists, while the screen is locked, while macOS
@@ -188,8 +194,11 @@ a field that macOS marks as a password field, or one whose mark it cannot read, 
 Touch ID prompt is always the owner's.
 
 Typing checks all of this before every character, and waits 0.2 seconds after a Return, a tab, a
-key, or a click so that focus can move first. It stops when its session ends or when its client
-gives up or goes away. A text that needs more than about 24 seconds (4800 characters, less with
+key, or a click so that focus can move first. It stops when its session ends, when `machands` gives
+up on it, or about 3 seconds after the `machands` process dies. `serve` and `mcp` also stop it when
+the other end of their stdout closes. Over ssh, that happens when sshd notices that the connection is
+gone. `mcp` reads no message while a text is being typed, so a `notifications/cancelled` does not
+stop it. A text that needs more than about 24 seconds (4800 characters, less with
 line breaks) is refused before the first character, so send it in parts.
 
 The macOS tests run on any machine with Lua 5.4 and Python 3, against a stub of Hammerspoon. `LUA`
