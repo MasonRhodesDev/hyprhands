@@ -24,6 +24,7 @@ import argparse
 import base64
 import json
 import os
+import select
 import struct
 import subprocess
 import sys
@@ -38,8 +39,9 @@ HS_CANDIDATES = [
 STATE_DIR = os.path.expanduser("~/.local/state/machands")
 STOP_FILE = os.path.join(STATE_DIR, "stop")
 POLL = 0.03
-JOB_TIMEOUT = 15.0
+JOB_TIMEOUT = 30.0
 MAX_REQUEST = 16 << 20
+VERSION = "0.2.0"
 
 
 class HandsError(RuntimeError):
@@ -80,40 +82,69 @@ def raw_call(req):
     return json.loads(text)
 
 
-def call(req):
-    reply = raw_call(req)
-    while reply.get("ok") and "pending" in reply:
-        job = reply["pending"]
-        deadline = time.monotonic() + JOB_TIMEOUT
+def hung_up(stream):
+    poller = select.poll()
+    poller.register(stream, 0)
+    return bool(poller.poll(0))
+
+
+def finish_job(op, job, listener):
+    deadline = time.monotonic() + JOB_TIMEOUT
+    pending = True
+    try:
         while True:
             time.sleep(POLL)
             reply = raw_call({"op": "result", "job": job})
-            if not (reply.get("ok") and "pending" in reply):
-                break
+            pending = bool(reply.get("ok")) and "pending" in reply
+            if not pending:
+                return reply
             if time.monotonic() > deadline:
-                raise HandsError("the " + req["op"] + " job did not finish in time")
+                raise HandsError("the " + op + " job did not finish in time")
+            if listener and hung_up(listener):
+                raise HandsError("the client went away during " + op)
+    finally:
+        if pending:
+            cancel_job(job)
+
+
+def cancel_job(job):
+    try:
+        raw_call({"op": "cancel", "job": job})
+    except HandsError:
+        pass
+
+
+def call(req, listener=None):
+    reply = raw_call(req)
+    if reply.get("ok") and "pending" in reply:
+        reply = finish_job(req["op"], reply["pending"], listener)
     if not reply.pop("ok", False):
         raise HandsError(reply.get("error", "unknown error"))
     return reply
 
 
 class Session:
-    def __init__(self, client, monitor=None, quiet=False):
-        self.client, self.monitor, self.quiet = client, monitor, quiet
+    def __init__(self, client, monitor=None, quiet=False, listener=None):
+        self.client, self.monitor, self.quiet, self.listener = client, monitor, quiet, listener
         self.start()
 
-    def start(self):
-        self.hello = call({"op": "hello", "client": self.client, "monitor": self.monitor, "quiet": self.quiet})
+    def start(self, takeover=None):
+        self.hello = call({
+            "op": "hello", "client": self.client, "monitor": self.monitor, "quiet": self.quiet, "takeover": takeover,
+        })
         self.id = self.hello["session"]
 
     def __call__(self, op, **args):
         try:
-            return call(dict(args, op=op, session=self.id))
+            return call(dict(args, op=op, session=self.id), self.listener)
         except HandsError as e:
-            if not str(e).startswith("no session "):
+            if str(e).startswith("idle session "):
+                self.start()
+            elif str(e).startswith("no session "):
+                self.start(takeover="Hammerspoon lost this session, and may have lost an owner takeover with it")
+            else:
                 raise
-            self.start()
-            return call(dict(args, op=op, session=self.id))
+        return call(dict(args, op=op, session=self.id), self.listener)
 
     def close(self):
         try:
@@ -202,7 +233,17 @@ def read_frame(stream):
     body = stream.read(n)
     if len(body) < n:
         return None
-    return json.loads(body)
+    return body
+
+
+def parse_object(body):
+    try:
+        value = json.loads(body)
+    except (ValueError, RecursionError):
+        raise HandsError("the request is not JSON")
+    if not isinstance(value, dict):
+        raise HandsError("the request is not a JSON object")
+    return value
 
 
 def write_frame(stream, header, blob=None):
@@ -220,18 +261,19 @@ def serve(monitor):
     session = None
     try:
         while True:
-            req = read_frame(stdin)
-            if req is None:
+            body = read_frame(stdin)
+            if body is None:
                 return
-            op = req.get("op", "")
             try:
+                req = parse_object(body)
+                op = req.get("op", "")
                 if op == "hello":
                     if session is None:
-                        session = Session(req.get("client") or "jev", req.get("monitor") or monitor)
+                        session = Session(req.get("client") or "jev", req.get("monitor") or monitor, listener=stdout)
                     write_frame(stdout, dict(session.hello, ok=True))
                     continue
                 if session is None:
-                    session = Session("jev", monitor)
+                    session = Session("jev", monitor, listener=stdout)
                 args = {k: v for k, v in req.items() if k not in ("op", "session", "path")}
                 if op == "screenshot":
                     args.setdefault("format", "jpeg")
@@ -353,23 +395,26 @@ def mcp():
         sys.stdout.write(json.dumps(msg) + "\n")
         sys.stdout.flush()
 
-    for line in sys.stdin:
+    for line in sys.stdin.buffer:
         line = line.strip()
         if not line:
             continue
         try:
-            msg = json.loads(line)
-        except ValueError:
+            msg = parse_object(line)
+        except HandsError:
             continue
         method, mid = msg.get("method"), msg.get("id")
         if mid is None:
             continue
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            params = {}
         if method == "initialize":
-            version = (msg.get("params") or {}).get("protocolVersion") or "2025-06-18"
+            version = params.get("protocolVersion") or "2025-06-18"
             send({"jsonrpc": "2.0", "id": mid, "result": {
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "machands", "version": "0.1.0"},
+                "serverInfo": {"name": "machands", "version": VERSION},
                 "instructions": "Computer use on this Mac through Hammerspoon. Coordinates are screen points; the screenshot tool returns an image whose pixels are points. Prefer tree plus press for controls, screenshot plus click otherwise. When the owner uses the mouse or keyboard, input is refused until 5 seconds pass without them; wait and retry rather than working around it. Password fields and secure input are always the owner's.",
             }})
         elif method == "ping":
@@ -377,7 +422,6 @@ def mcp():
         elif method == "tools/list":
             send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
         elif method == "tools/call":
-            params = msg.get("params") or {}
             try:
                 content = run_tool(params.get("name", ""), params.get("arguments") or {})
                 send({"jsonrpc": "2.0", "id": mid, "result": {"content": content}})

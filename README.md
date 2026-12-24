@@ -155,6 +155,9 @@ Setup on the Mac:
 
    An existing `hs.eventtap` that rewrites keys should return `false` early for
    `Machands.ours(event)`, or it will remap what an agent types.
+   `hs.ipc` lets every process of the logged-in user run Lua inside Hammerspoon. Such a process
+   can use Hammerspoon's Screen Recording and Accessibility grants without any of the checks
+   below, so load it only on a Mac where you trust what runs under your account.
 3. Put `machands` on `PATH` and run `machands doctor`.
 
 Then:
@@ -171,12 +174,30 @@ Coordinates are logical points of the driven screen. The tree comes back as a fl
 nodes with ids that `press` (AXPress) and the `ax_*` requests act on, valid for the last two trees.
 While a session drives, the screen gets a tape frame and a caption, hidden for every capture.
 
-machands watches the owner's own mouse and keyboard events all the time (it tags its own). One
-latches the session in flight for good, and refuses every other call until 5 seconds pass
-without the owner. Input is also refused while the stop file exists, while the screen is locked,
-and when the takeover watch is not running. Typing, bare keys and
-setting a value are refused while macOS secure input is on, and password fields are never read
-or written, so a password or Touch ID prompt is always the owner's.
+machands watches the owner's own mouse and keyboard events all the time (it tags its own). Any
+key, modifier, click, or scroll counts, and so does a pointer move that ends more than 64 points
+from where the agent left the pointer. An owner event latches every open session for good: it can
+still look, but its input is refused until the client starts a new session. Input from any session
+is refused until 5 seconds pass without the owner. The same 5 seconds apply after the watch was
+off, which includes the moment `machands.lua` loads. A session that Hammerspoon forgets in a
+config reload comes back latched, so restart `serve` after a reload.
+
+All input is also refused while the stop file exists, while the screen is locked, while macOS
+secure input is on, and while another text is still being typed. machands does not read or write
+a field that macOS marks as a password field, or one whose mark it cannot read, so a password or
+Touch ID prompt is always the owner's.
+
+Typing checks all of this before every character, and waits 0.2 seconds after a Return, a tab, a
+key, or a click so that focus can move first. It stops when its session ends or when its client
+gives up or goes away. A text that needs more than about 24 seconds (4800 characters, less with
+line breaks) is refused before the first character, so send it in parts.
+
+The macOS tests run on any machine with Lua 5.4 and Python 3, against a stub of Hammerspoon. `LUA`
+names the interpreter if it is not `lua5.4`:
+
+```sh
+python3 -m unittest discover -s tests/macos
+```
 
 ## The demos
 

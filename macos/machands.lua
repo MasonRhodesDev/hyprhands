@@ -21,24 +21,31 @@ local LABEL_VALUE_CHARS = 120
 local TOLERANCE = 64
 local COOLOFF = 5
 local CAPTURE_SETTLE = 0.06
-local TYPE_CHUNK = 8
-local TYPE_MAX = 20000
+local TYPE_PACE = 0.003
+local TYPE_COST = 0.005
+local TYPE_SECONDS = 24
+local FOCUS_SETTLE = 0.2
+local CLIENT_GONE = 3
 local MAX_CLICKS = 3
 local JOB_TTL = 120
+local PASSWORD_FIELD = "AXSecureTextField"
+local NO_SUCH_ATTRIBUTE = "Attribute is not supported by target"
 
 local sessions = {}
+local idled = {}
 local refs = {}
-local refSubroles = {}
 local refBase = 0
 local treeBases = {}
 local jobs = {}
+local typing = nil
 local ripples = {}
 local nextId = 0
 local overlay = nil
 local lingerTimer = nil
 local watcher = nil
 local guardTimer = nil
-local ownerAt = 0
+local cooloff = { since = 0, why = "" }
+local focusMovedAt = 0
 local agentCursor = { x = -1e6, y = -1e6 }
 
 local function now()
@@ -124,18 +131,18 @@ local function canonicalKey(k)
   return KEY_NAMES[k] or k
 end
 
-local function parseCombo(combo, sep)
+local function parseCombo(combo)
   if type(combo) ~= "string" or combo == "" then error("no key combo given") end
   local parts = {}
   local key
   local body = combo
-  if #combo > 1 and string.sub(combo, -1) == sep and string.sub(combo, -2, -2) == sep then
-    key = sep
+  if string.sub(combo, -2) == "++" then
+    key = "+"
     body = string.sub(combo, 1, -3)
   end
-  for part in string.gmatch(body, "[^" .. (sep == "-" and "%-" or "%+") .. "]+") do parts[#parts + 1] = part end
+  for part in string.gmatch(body, "[^+]+") do parts[#parts + 1] = part end
   if not key then
-    if combo == sep then key = sep else key = table.remove(parts) end
+    if combo == "+" then key = "+" else key = table.remove(parts) end
   end
   if not key then error("no key in combo " .. combo) end
   local mods = {}
@@ -202,7 +209,9 @@ end
 
 local function liveSessions()
   local n = 0
-  for _ in pairs(sessions) do n = n + 1 end
+  for _, s in pairs(sessions) do
+    if now() - s.seen <= SESSION_IDLE then n = n + 1 end
+  end
   return n
 end
 
@@ -213,8 +222,12 @@ local function closeOverlay()
   end
 end
 
+local function holdInput(why)
+  cooloff = { since = now(), why = why }
+end
+
 local function latch(reason)
-  ownerAt = now()
+  holdInput("the owner used the Mac")
   for _, s in pairs(sessions) do
     if not s.takeover then s.takeover = reason end
   end
@@ -225,23 +238,30 @@ local function watcherLive()
   return watcher ~= nil and watcher:isEnabled()
 end
 
+local POINTER_MOVES = {
+  [types.mouseMoved] = true, [types.leftMouseDragged] = true, [types.rightMouseDragged] = true,
+  [types.otherMouseDragged] = true,
+}
+
 local function armWatcher()
   if watcherLive() then return end
+  holdInput("the takeover watch was off")
   if watcher then
     watcher:start()
     if watcher:isEnabled() then return end
   end
   watcher = hs.eventtap.new({
-    types.mouseMoved, types.leftMouseDown, types.rightMouseDown, types.leftMouseDragged,
-    types.keyDown, types.scrollWheel,
+    types.mouseMoved, types.leftMouseDragged, types.rightMouseDragged, types.otherMouseDragged,
+    types.leftMouseDown, types.rightMouseDown, types.otherMouseDown, types.scrollWheel,
+    types.keyDown, types.flagsChanged,
   }, function(event)
     if M.ours(event) then return false end
     local t = event:getType()
-    if t == types.mouseMoved or t == types.leftMouseDragged then
+    if POINTER_MOVES[t] then
       local p = hs.mouse.absolutePosition()
       local dx, dy = p.x - agentCursor.x, p.y - agentCursor.y
       if dx * dx + dy * dy > TOLERANCE * TOLERANCE then latch("the owner moved the mouse") end
-    elseif t == types.keyDown then
+    elseif t == types.keyDown or t == types.flagsChanged then
       latch("the owner pressed a key")
     else
       latch("the owner clicked or scrolled")
@@ -262,13 +282,25 @@ local function endSession(id, why)
   end
 end
 
+local function dropJob(id, why)
+  if jobs[id] then jobs[id].ended = why end
+  jobs[id] = nil
+end
+
 local function sweep()
   local t = now()
   for id, s in pairs(sessions) do
-    if t - s.seen > SESSION_IDLE then endSession(id, "idle") end
+    if t - s.seen > SESSION_IDLE then
+      if s.takeover then
+        closeOverlay()
+      else
+        endSession(id, "idle")
+        idled[id] = true
+      end
+    end
   end
   for id, j in pairs(jobs) do
-    if t - j.started > JOB_TTL then jobs[id] = nil end
+    if t - j.started > JOB_TTL then dropJob(id, "it took too long") end
   end
 end
 
@@ -279,6 +311,7 @@ end
 
 local function session(req)
   local s = req.session and sessions[req.session]
+  if not s and idled[req.session] then error("idle session " .. req.session .. " was closed; send hello first") end
   if not s then error("no session " .. tostring(req.session) .. "; send hello first") end
   s.seen = now()
   return s
@@ -310,6 +343,18 @@ end
 local function axString(v)
   if type(v) == "string" then return v end
   return nil
+end
+
+local function subroleOf(el)
+  local subrole, err = el:attributeValue("AXSubrole")
+  if err == NO_SUCH_ATTRIBUTE then err = nil end
+  return axString(subrole), err
+end
+
+local function isPasswordField(el)
+  local subrole, err = subroleOf(el)
+  if err then error("refused: whether that is a password field could not be read (" .. err .. ")") end
+  return subrole == PASSWORD_FIELD
 end
 
 local function squash(text)
@@ -353,26 +398,25 @@ local function lendLabels(nodes, byId)
   end
 end
 
-local function keepRefs(found, subroles, base)
+local function keepRefs(found, base)
   treeBases[#treeBases + 1] = base
   while #treeBases > 2 do table.remove(treeBases, 1) end
   local oldest = treeBases[1]
   for id in pairs(refs) do
-    if id <= oldest then refs[id] = nil refSubroles[id] = nil end
+    if id <= oldest then refs[id] = nil end
   end
-  for id, el in pairs(found) do refs[id] = el refSubroles[id] = subroles[id] end
+  for id, el in pairs(found) do refs[id] = el end
 end
 
-local function newRef(el, subrole)
+local function newRef(el)
   refBase = refBase + 1
   refs[refBase] = el
-  refSubroles[refBase] = subrole
   return refBase
 end
 
 local function walkTree(s, root, done)
   local sf = s.screen:fullFrame()
-  local nodes, byId, found, subroles = {}, {}, {}, {}
+  local nodes, byId, found = {}, {}, {}
   local base = refBase
   local queue = { { root, 0 } }
   local head = 1
@@ -392,7 +436,7 @@ local function walkTree(s, root, done)
     local el, parent = queue[head][1], queue[head][2]
     head = head + 1
     local role = axString(el:attributeValue("AXRole")) or ""
-    local subrole = axString(el:attributeValue("AXSubrole"))
+    local subrole, unread = subroleOf(el)
     local title = axString(el:attributeValue("AXTitle"))
     local desc = axString(el:attributeValue("AXDescription"))
     local rawValue = el:attributeValue("AXValue")
@@ -410,8 +454,7 @@ local function walkTree(s, root, done)
     refBase = refBase + 1
     local id = refBase
     found[id] = el
-    subroles[id] = subrole
-    local secure = subrole == "AXSecureTextField"
+    local secure = unread ~= nil or subrole == PASSWORD_FIELD
     local node = {
       id = id, parent = parent, role = role, label = secure and (title or desc or "") or axLabel(title, desc, value),
       frame = frame, press = press,
@@ -441,7 +484,7 @@ local function walkTree(s, root, done)
     end
   end
   lendLabels(nodes, byId)
-  done(nodes, found, subroles, base, capped, now() - started)
+  done(nodes, found, base, capped, now() - started)
 end
 
 local function captureTo(s, path, format, logical)
@@ -455,16 +498,26 @@ local function captureTo(s, path, format, logical)
   return w, h
 end
 
-local function refuseInput(s)
+local function stillTyping(job)
+  if sessions[job.typist.id] ~= job.typist then
+    job.ended = job.ended or "its session ended"
+  elseif now() - job.polled > CLIENT_GONE then
+    job.ended = job.ended or "its client went away"
+  end
+  return not job.ended and not job.result
+end
+
+local function refuseInput(s, job)
   if not watcherLive() then
     armWatcher()
-    error("refused: the takeover watch was not running; it is armed again, retry")
+    error("refused: the takeover watch was not running; input resumes after it has run for " .. COOLOFF .. "s")
   end
   if s.takeover then error("refused: " .. s.takeover) end
-  local quiet = now() - ownerAt
+  local quiet = now() - cooloff.since
   if quiet < COOLOFF then
-    error(string.format("refused: the owner used the Mac %.0fs ago (input resumes after %ds without them)", quiet, COOLOFF))
+    error(string.format("refused: %s %.0fs ago (input resumes %ds after that)", cooloff.why, quiet, COOLOFF))
   end
+  if typing and typing ~= job and stillTyping(typing) then error("refused: another text is still being typed") end
   if exists(STOP_FILE) then error("refused: the stop file exists (machands resume clears it)") end
   if screenLocked() then error("refused: the screen is locked") end
   if hs.eventtap.isSecureInputEnabled() then
@@ -487,6 +540,10 @@ local function number(v, name)
   return n
 end
 
+local function focusMayMove()
+  focusMovedAt = now()
+end
+
 local function click(s, x, y, button, count)
   local p = toGlobal(s.screen, x, y)
   aimed(s, x, y)
@@ -502,17 +559,19 @@ local function click(s, x, y, button, count)
     post(u)
     hs.timer.usleep(30000)
   end
+  focusMayMove()
   ripple(s.screen, x, y)
 end
 
 local function key(s, combo)
-  local mods, k = parseCombo(combo, "+")
+  local mods, k = parseCombo(combo)
   if not hs.keycodes.map[k] then error("no key named " .. k) end
   local d = hs.eventtap.event.newKeyEvent(mods, k, true)
   local u = hs.eventtap.event.newKeyEvent(mods, k, false)
   post(d)
   hs.timer.usleep(10000)
   post(u)
+  focusMayMove()
 end
 
 local function typeChar(s, ch)
@@ -526,24 +585,24 @@ local function typeChar(s, ch)
   u:setUnicodeString(ch)
   post(d)
   post(u)
-  hs.timer.usleep(3000)
+  if string.find(ch, "%c") then focusMayMove() end
 end
 
-local function startJob(work)
-  local job = newId("j")
-  jobs[job] = { started = now() }
+local function startJob(work, typist)
+  local id = newId("j")
+  local job = { started = now(), polled = now(), typist = typist }
+  jobs[id] = job
   coroutine.wrap(function()
-    local ok, result = pcall(work)
-    if not jobs[job] then return end
+    local ok, result = pcall(work, job)
     if ok then
       result = result or {}
       result.ok = true
-      jobs[job].result = result
+      job.result = result
     else
-      jobs[job].result = { ok = false, error = (tostring(result):gsub("^.-:%d+: ", "")) }
+      job.result = { ok = false, error = (tostring(result):gsub("^.-:%d+: ", "")) }
     end
   end)()
-  return { pending = job }
+  return { pending = id }
 end
 
 local ops = {}
@@ -555,11 +614,16 @@ function ops.hello(req)
   if not screen then error("no monitor " .. tostring(req.monitor)) end
   local id = newId("s")
   sessions[id] = { id = id, screen = screen, seen = now(), cursor = hs.mouse.absolutePosition(), client = req.client or "" }
+  if type(req.takeover) == "string" then sessions[id].takeover = req.takeover end
   if lingerTimer then lingerTimer:stop() lingerTimer = nil end
   if not req.quiet then
     if overlay and overlay.screen:id() ~= screen:id() then overlay.canvas:delete() overlay = nil end
     if not overlay then overlay = drawOverlay(screen) end
-    caption(req.client and (req.client .. " is driving") or "driving")
+    if sessions[id].takeover then
+      caption("stopped: " .. sessions[id].takeover, true)
+    else
+      caption(req.client and (req.client .. " is driving") or "driving")
+    end
   end
   return {
     session = id, monitor = monitorOf(screen), a11y = hs.accessibilityState(false),
@@ -580,7 +644,7 @@ function ops.state(req)
   local x, y = toLocal(s.screen, p.x, p.y)
   return {
     window = windowInfo(s.screen, frontWindow()), cursor = { x, y }, takeover = s.takeover,
-    stop_file = exists(STOP_FILE), locked = screenLocked(), owner_quiet = now() - ownerAt,
+    stop_file = exists(STOP_FILE), locked = screenLocked(), owner_quiet = now() - cooloff.since,
     secure_input = hs.eventtap.isSecureInputEnabled(), watching = watcherLive(),
   }
 end
@@ -626,8 +690,8 @@ function ops.tree(req)
   end
   local result
   local job = startJob(function()
-    walkTree(s, root, function(nodes, found, subroles, base, capped, seconds)
-      keepRefs(found, subroles, base)
+    walkTree(s, root, function(nodes, found, base, capped, seconds)
+      keepRefs(found, base)
       result = {
         app = target:name(), bundle = target:bundleID(), pid = target:pid(),
         nodes = nodes, capped = capped, seconds = seconds,
@@ -648,11 +712,11 @@ function ops.focused(req)
     local x, y = toLocal(s.screen, pos.x, pos.y)
     frame = { x, y, size.w, size.h }
   end
-  local subrole = axString(el:attributeValue("AXSubrole"))
-  local value = subrole ~= "AXSecureTextField" and axString(el:attributeValue("AXValue")) or nil
+  local subrole, unread = subroleOf(el)
+  local value = not unread and subrole ~= PASSWORD_FIELD and axString(el:attributeValue("AXValue")) or nil
   return {
     field = {
-      id = newRef(el, subrole), role = axString(el:attributeValue("AXRole")) or "", subrole = subrole,
+      id = newRef(el), role = axString(el:attributeValue("AXRole")) or "", subrole = subrole,
       label = axLabel(axString(el:attributeValue("AXTitle")), axString(el:attributeValue("AXDescription")), nil),
       placeholder = axString(el:attributeValue("AXPlaceholderValue")) or "",
       value = value and string.sub(value, 1, VALUE_CHARS) or "", frame = frame,
@@ -664,7 +728,7 @@ local function ref(req)
   local id = tonumber(req.id)
   local el = id and refs[id]
   if not el then error("no element " .. tostring(req.id) .. " in the last two trees; read the tree again") end
-  return el, refSubroles[id]
+  return el
 end
 
 function ops.ax_press(req)
@@ -673,6 +737,7 @@ function ops.ax_press(req)
   local el = ref(req)
   local ok, err = el:performAction("AXPress")
   agentCursor = hs.mouse.absolutePosition()
+  focusMayMove()
   return { done = ok ~= nil and ok ~= false and err == nil }
 end
 
@@ -681,14 +746,15 @@ function ops.ax_focus(req)
   refuseInput(s)
   local el = ref(req)
   local ok, err = el:setAttributeValue("AXFocused", true)
+  focusMayMove()
   return { done = ok ~= nil and ok ~= false and err == nil }
 end
 
 function ops.ax_set_value(req)
   local s = session(req)
   refuseInput(s)
-  local el, subrole = ref(req)
-  if subrole == "AXSecureTextField" then error("refused: that is a password field, and it is the owner's") end
+  local el = ref(req)
+  if isPasswordField(el) then error("refused: that is a password field, and it is the owner's") end
   if type(req.text) ~= "string" then error("text must be a string") end
   local ok, err = el:setAttributeValue("AXValue", req.text)
   return { done = ok ~= nil and ok ~= false and err == nil }
@@ -696,8 +762,8 @@ end
 
 function ops.ax_value(req)
   session(req)
-  local el, subrole = ref(req)
-  if subrole == "AXSecureTextField" then return {} end
+  local el = ref(req)
+  if isPasswordField(el) then return {} end
   return { value = axString(el:attributeValue("AXValue")) }
 end
 
@@ -759,21 +825,24 @@ function ops.type(req)
   local s = session(req)
   local text = req.text
   if type(text) ~= "string" then error("text must be a string") end
-  if utf8.len(text) == nil then error("text is not valid UTF-8") end
-  if utf8.len(text) > TYPE_MAX then error("text is over " .. TYPE_MAX .. " characters") end
+  local length = utf8.len(text)
+  if length == nil then error("text is not valid UTF-8") end
+  local _, breaks = string.gsub(text, "%c", "")
+  local seconds = length * TYPE_COST + breaks * FOCUS_SETTLE
+  if seconds > TYPE_SECONDS then
+    error(string.format("text needs about %.0fs to type and the limit is %ds; send it in parts", seconds, TYPE_SECONDS))
+  end
   refuseInput(s)
-  return startJob(function()
-    local n = 0
+  return startJob(function(job)
+    typing = job
     for _, code in utf8.codes(text) do
-      if n % TYPE_CHUNK == 0 then
-        if n > 0 then hs.coroutineApplicationYield() end
-        refuseInput(s)
-      end
+      hs.coroutineApplicationYield(math.max(TYPE_PACE, focusMovedAt + FOCUS_SETTLE - now()))
+      if not stillTyping(job) then error("the typing stopped: " .. job.ended) end
+      refuseInput(s, job)
       typeChar(s, utf8.char(code))
-      n = n + 1
     end
-    return { typed = n }
-  end)
+    return { typed = length }
+  end, s)
 end
 
 function ops.bring(req)
@@ -783,6 +852,7 @@ function ops.bring(req)
   if not w then error("no window " .. tostring(req.address)) end
   w:focus()
   agentCursor = hs.mouse.absolutePosition()
+  focusMayMove()
   return {}
 end
 ops.focus = ops.bring
@@ -808,11 +878,18 @@ ops.spawn = ops.launch
 function ops.result(req)
   local j = jobs[req.job]
   if not j then error("no job " .. tostring(req.job)) end
+  if j.typist and not j.result and not stillTyping(j) then error("the typing stopped: " .. j.ended) end
+  j.polled = now()
   if not j.result then return { pending = req.job } end
   jobs[req.job] = nil
   if not j.result.ok then error(j.result.error) end
   j.result.ok = nil
   return j.result
+end
+
+function ops.cancel(req)
+  dropJob(req.job or "", "its client gave up")
+  return {}
 end
 
 function ops.doctor()
