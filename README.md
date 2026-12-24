@@ -205,7 +205,7 @@ Typing stops when its session ends, when `machands` gives up on it, or about 3 s
 as `machands type` watches stderr as well, and stops when its terminal closes. Over ssh, that
 happens when sshd notices that the connection is gone. `mcp` reads no message while a text is
 being typed, so a `notifications/cancelled` does not stop it. A text that needs more than about 24
-seconds (4800 characters, less with line breaks) is refused before the first character, so send it
+seconds (3000 characters, less with line breaks) is refused before the first character, so send it
 in parts.
 
 The macOS tests run on any machine with Lua 5.4 and Python 3, against a stub of Hammerspoon. `LUA`

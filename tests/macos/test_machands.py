@@ -351,6 +351,21 @@ class TypingTest(MacTest):
         self.assertEqual(self.mac.typed(), "")
 
 
+    def test_a_text_is_typed_whole_or_refused_at_the_speed_of_a_real_mac(self):
+        self.mac.set("lag", 0.005)
+        for length in (2900, 3000, 3100, 3900, 4500, 4800):
+            with self.subTest(length):
+                before = len(self.mac.posted())
+                with machands.Session("cli") as session:
+                    try:
+                        session("type", text="x" * length)
+                    except machands.HandsError as e:
+                        self.assertIn("send it in parts", str(e))
+                        self.assertGreater(length, 3000)
+                        length = 0
+                self.assertEqual(len(self.mac.typed(since=before)), length)
+
+
 class OrphanTypingTest(MacTest):
     def test_typing_ends_with_its_session(self):
         session = self.hello()
@@ -549,7 +564,7 @@ class ListenerTest(MacTest):
 
     def test_typing_ends_when_nobody_reads_the_replies(self):
         def check(start, full):
-            typed = self.while_typing(start, "A" * 4000, full, lambda: self.reader.close())
+            typed = self.while_typing(start, "A" * 3000, full, lambda: self.reader.close())
             self.assertGreater(len(typed), 0)
             self.assertLess(len(typed), 400)
 
