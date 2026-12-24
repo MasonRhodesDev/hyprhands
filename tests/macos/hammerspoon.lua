@@ -5,6 +5,7 @@ local mac = {
   lag = 0,
   secure = false,
   locked = false,
+  tapsBlind = false,
   stopFile = false,
   tapCanStart = true,
   focusDelay = nil,
@@ -110,7 +111,7 @@ local function deliver()
   while #dispatched > 0 do
     local event = table.remove(dispatched, 1)
     for _, tap in ipairs(taps) do
-      if tap.enabled and tap.watches[event.kind] then tap.fn(event) end
+      if tap.enabled and not mac.tapsBlind and tap.watches[event.kind] then tap.fn(event) end
     end
   end
 end
@@ -281,6 +282,7 @@ hs = {
   },
   eventtap = {
     isSecureInputEnabled = function() return mac.secure end,
+    checkKeyboardModifiers = function() return set(sorted(down)) end,
     new = function(kinds, fn)
       local tap = setmetatable({ fn = fn, watches = {}, enabled = false }, tapMethods)
       for _, kind in ipairs(kinds) do tap.watches[kind] = true end

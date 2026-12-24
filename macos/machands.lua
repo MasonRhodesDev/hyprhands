@@ -566,12 +566,13 @@ local function click(s, x, y, button, count)
 end
 
 local function releases(mods)
-  local flags = {}
-  for m in pairs(ownerMods) do flags[m] = true end
+  local down, held, flags = hs.eventtap.checkKeyboardModifiers(), {}, {}
+  for m in pairs(ownerMods) do held[m] = down[m] end
+  for m in pairs(held) do flags[m] = true end
   for _, m in ipairs(mods) do flags[m] = true end
   local events = {}
   for _, m in ipairs(mods) do
-    if flags[m] and not ownerMods[m] then
+    if flags[m] and not held[m] then
       flags[m] = nil
       events[#events + 1] = hs.eventtap.event.newKeyEvent(m, false):setFlags(flags)
     end

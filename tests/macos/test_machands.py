@@ -259,7 +259,29 @@ class ModifierTest(MacTest):
             with self.subTest(held=held, combo=combo):
                 events = self.press(self.owner_holds(held), combo)
                 self.assertNotIn(("flagsChanged", held), [(e["kind"], e["key"]) for e in events])
+                self.assertEqual(events[-1]["flags"], [held])
                 self.assertEqual(self.down(), [held])
+
+    def let_go_while_the_watch_is_off(self):
+        self.mac.do("tap_off")
+        self.mac.do("owner", "flagsChanged")
+
+    def let_go_while_the_watch_sees_nothing(self):
+        self.mac.set("tapsBlind", True)
+        self.mac.do("owner", "flagsChanged")
+        self.mac.set("tapsBlind", False)
+
+    def test_a_modifier_the_owner_let_go_of_unseen_does_not_come_back(self):
+        for let_go in (self.let_go_while_the_watch_is_off, self.let_go_while_the_watch_sees_nothing):
+            for held, combo in ((("cmd", "alt"), "ctrl+c"), (("shift",), "cmd+alt+c"), (("cmd",), "cmd+c")):
+                with self.subTest(let_go=let_go.__name__, held=held, combo=combo):
+                    self.owner_holds(*held)
+                    let_go()
+                    self.mac.advance(8)
+                    for _ in range(2):
+                        events = self.press(self.hello(), combo)
+                        self.assertEqual(events[-1]["flags"], [])
+                        self.assertEqual(self.down(), [])
 
     def test_a_modifier_the_owner_let_go_of_unseen_is_released_after_the_pointer_moved(self):
         self.owner_holds("cmd")
