@@ -201,11 +201,12 @@ The error for a missing answer says how many characters were typed. An app that 
 moved the focus is not caught, for example a page that opens a password field a second later.
 
 Typing stops when its session ends, when `machands` gives up on it, or about 3 seconds after the
-`machands` process dies. It also stops when the other end of stdout closes. A direct command such as
-`machands type` watches stderr as well, and stops when its terminal closes. Over ssh, that happens
-when sshd notices that the connection is gone. `mcp` reads no message while a text is being typed, so a `notifications/cancelled` does not
-stop it. A text that needs more than about 24 seconds (4800 characters, less with
-line breaks) is refused before the first character, so send it in parts.
+`machands` process dies. It also stops when the other end of stdout closes. A direct command such
+as `machands type` watches stderr as well, and stops when its terminal closes. Over ssh, that
+happens when sshd notices that the connection is gone. `mcp` reads no message while a text is
+being typed, so a `notifications/cancelled` does not stop it. A text that needs more than about 24
+seconds (4800 characters, less with line breaks) is refused before the first character, so send it
+in parts.
 
 The macOS tests run on any machine with Lua 5.4 and Python 3, against a stub of Hammerspoon. `LUA`
 names the interpreter if it is not `lua5.4`:
