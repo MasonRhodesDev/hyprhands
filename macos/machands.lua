@@ -47,6 +47,7 @@ local guardTimer = nil
 local cooloff = { since = 0, why = "" }
 local focusMovedAt = 0
 local agentCursor = { x = -1e6, y = -1e6 }
+local ownerMods = {}
 
 local function now()
   return hs.timer.secondsSinceEpoch()
@@ -257,6 +258,7 @@ local function armWatcher()
   }, function(event)
     if M.ours(event) then return false end
     local t = event:getType()
+    if t ~= types.keyDown then ownerMods = event:getFlags() end
     if POINTER_MOVES[t] then
       local p = hs.mouse.absolutePosition()
       local dx, dy = p.x - agentCursor.x, p.y - agentCursor.y
@@ -563,14 +565,30 @@ local function click(s, x, y, button, count)
   ripple(s.screen, x, y)
 end
 
+local function releases(mods)
+  local flags = {}
+  for m in pairs(ownerMods) do flags[m] = true end
+  for _, m in ipairs(mods) do flags[m] = true end
+  local events = {}
+  for _, m in ipairs(mods) do
+    if flags[m] and not ownerMods[m] then
+      flags[m] = nil
+      events[#events + 1] = hs.eventtap.event.newKeyEvent(m, false):setFlags(flags)
+    end
+  end
+  return events
+end
+
 local function key(s, combo)
   local mods, k = parseCombo(combo)
   if not hs.keycodes.map[k] then error("no key named " .. k) end
   local d = hs.eventtap.event.newKeyEvent(mods, k, true)
   local u = hs.eventtap.event.newKeyEvent(mods, k, false)
+  local ups = releases(mods)
   post(d)
   hs.timer.usleep(10000)
   post(u)
+  for _, up in ipairs(ups) do post(up) end
   focusMayMove()
 end
 

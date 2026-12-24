@@ -208,6 +208,74 @@ class WatchTest(MacTest):
                 self.assertTrue(self.send(session, "state").get("takeover"))
 
 
+class ModifierTest(MacTest):
+    TAG = 0x6D616368
+
+    def down(self):
+        return self.mac.do("look")["down"]
+
+    def press(self, session, combo):
+        before = len(self.mac.posted())
+        self.assertTrue(self.send(session, "key", combo=combo)["ok"])
+        self.mac.advance(0.1)
+        return self.mac.posted()[before:]
+
+    def owner_holds(self, *mods):
+        self.mac.do("owner", "flagsChanged", 300, 300, mods)
+        self.mac.advance(6)
+        return self.hello()
+
+    def test_no_modifier_stays_down_after_a_combination(self):
+        session = self.hello()
+        for combo in (
+            "cmd+c", "alt+c", "ctrl+c", "shift+c", "fn+c", "cmd+alt+c", "ctrl+alt+cmd+c", "cmd+shift+c",
+            "cmd+command+c", "cmd+shift",
+        ):
+            with self.subTest(combo):
+                events = self.press(session, combo)
+                self.assertEqual(self.down(), [])
+                self.assertEqual(events[-1]["flags"], [])
+
+    def test_the_modifiers_come_up_one_by_one_after_the_key(self):
+        events = self.press(self.hello(), "ctrl+alt+cmd+c")
+        self.assertEqual([(e["kind"], e["key"], e["flags"]) for e in events], [
+            ("keyDown", "c", ["alt", "cmd", "ctrl"]),
+            ("keyUp", "c", ["alt", "cmd", "ctrl"]),
+            ("flagsChanged", "ctrl", ["alt", "cmd"]),
+            ("flagsChanged", "alt", ["cmd"]),
+            ("flagsChanged", "cmd", []),
+        ])
+
+    def test_the_releases_are_tagged_and_do_not_latch_the_session(self):
+        session = self.hello()
+        events = self.press(session, "cmd+alt+c")
+        self.assertIn("flagsChanged", [e["kind"] for e in events])
+        self.assertEqual({e.get("tag") for e in events}, {self.TAG})
+        self.assertNotIn("takeover", self.send(session, "state"))
+        self.assertTrue(self.send(session, "key", combo="cmd+c")["ok"])
+
+    def test_a_modifier_the_owner_holds_stays_down(self):
+        for held, combo in (("cmd", "cmd+c"), ("cmd", "cmd+alt+c"), ("shift", "cmd+alt+c")):
+            with self.subTest(held=held, combo=combo):
+                events = self.press(self.owner_holds(held), combo)
+                self.assertNotIn(("flagsChanged", held), [(e["kind"], e["key"]) for e in events])
+                self.assertEqual(self.down(), [held])
+
+    def test_a_modifier_the_owner_let_go_of_unseen_is_released_after_the_pointer_moved(self):
+        self.owner_holds("cmd")
+        self.mac.do("owner", "mouseMoved", 300, 300)
+        self.mac.advance(6)
+        self.press(self.hello(), "cmd+alt+c")
+        self.assertEqual(self.down(), [])
+
+    def test_text_clicks_and_scrolls_leave_no_modifier_down(self):
+        session = self.hello()
+        for op, args in INPUTS + [("type", {"text": "A\nb\tc"})]:
+            with self.subTest(op):
+                self.assertTrue(self.finish(self.send(session, op, **args))["ok"])
+                self.assertEqual(self.down(), [])
+
+
 class TypingTest(MacTest):
     def test_nothing_is_typed_into_a_password_field_a_return_or_tab_moved_to(self):
         for delay in (0, 0.05, 0.15):
