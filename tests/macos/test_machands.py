@@ -1,0 +1,527 @@
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import select
+import struct
+import subprocess
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+MACOS = HERE.parents[1] / "macos"
+LUA = os.environ.get("LUA", "lua5.4")
+HS_LATENCY = 0.02
+LINUX_POLL = select.poll
+
+sys.dont_write_bytecode = True
+_loader = importlib.machinery.SourceFileLoader("machands", str(MACOS / "machands"))
+machands = importlib.util.module_from_spec(importlib.util.spec_from_loader("machands", _loader))
+_loader.exec_module(machands)
+
+
+class Mac:
+    def __init__(self):
+        self.lua = subprocess.Popen(
+            [LUA, str(HERE / "hammerspoon.lua")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8"
+        )
+        self.at_time = []
+        self.reload()
+
+    def close(self):
+        self.lua.stdin.close()
+        self.lua.stdout.close()
+        self.lua.wait()
+
+    def do(self, command, *args):
+        self.lua.stdin.write(json.dumps({"do": command, "args": args, "n": len(args)}) + "\n")
+        self.lua.stdin.flush()
+        reply = json.loads(self.lua.stdout.readline())
+        if not reply["ok"]:
+            raise AssertionError(reply["value"])
+        return reply.get("value")
+
+    def reload(self):
+        self.do("load", str(MACOS / "machands.lua"))
+
+    def set(self, name, value):
+        self.do("set", name, value)
+
+    def advance(self, seconds):
+        self.do("advance", seconds)
+        for due in [d for d in self.at_time if d[0] <= self.clock()]:
+            self.at_time.remove(due)
+            due[1]()
+
+    def clock(self):
+        return self.do("clock")
+
+    def raw(self, req):
+        return json.loads(self.do("call", json.dumps(req)))
+
+    def raw_call(self, req):
+        reply = self.raw(req)
+        self.advance(HS_LATENCY)
+        return reply
+
+    def posted(self):
+        return self.do("look")["posted"]
+
+    def typed(self, since=0):
+        return "".join(
+            "\n" if e.get("key") == "return" else e["text"]
+            for e in self.posted()[since:]
+            if e["kind"] == "keyDown" and (e.get("text") or e.get("key") == "return")
+        )
+
+    def typed_into_password_field(self):
+        return "".join(e.get("text") or "<%s>" % e["key"] for e in self.posted() if e["kind"] == "keyDown" and e["secure"])
+
+
+class MacTest(unittest.TestCase):
+    def setUp(self):
+        self.mac = Mac()
+        self.addCleanup(self.mac.close)
+        clock = types.SimpleNamespace(sleep=self.mac.advance, monotonic=self.mac.clock, time=self.mac.clock)
+        for name, stand_in in (("raw_call", self.mac.raw_call), ("time", clock)):
+            patch = mock.patch.object(machands, name, stand_in)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.mac.advance(6)
+
+    def hello(self):
+        return self.mac.raw({"op": "hello", "client": "test"})["session"]
+
+    def send(self, session, op, **args):
+        return self.mac.raw(dict(args, op=op, session=session))
+
+    def finish(self, reply):
+        while reply["ok"] and "pending" in reply:
+            self.mac.advance(0.03)
+            reply = self.mac.raw({"op": "result", "job": reply["pending"]})
+        return reply
+
+    def type(self, session, text):
+        return self.finish(self.send(session, "type", text=text))
+
+    def when(self, op, action):
+        send = machands.raw_call
+
+        def watched(req):
+            if req["op"] == op:
+                action()
+            return send(req)
+
+        patch = mock.patch.object(machands, "raw_call", watched)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def piped(self, server, sent):
+        read_end, write_end = os.pipe()
+        self.reader, self.writer = os.fdopen(read_end, "rb"), os.fdopen(write_end, "wb")
+        self.addCleanup(self.reader.close)
+        stdin = io.TextIOWrapper(io.BytesIO(sent), encoding="utf-8")
+        with mock.patch.multiple(sys, stdin=stdin, stdout=io.TextIOWrapper(self.writer, encoding="utf-8")):
+            try:
+                server()
+            finally:
+                try:
+                    sys.stdout.close()
+                except BrokenPipeError:
+                    pass
+        return self.reader.read()
+
+    def assertRefused(self, reply):
+        self.assertFalse(reply["ok"], reply)
+        self.assertIn("refused: ", reply["error"])
+
+
+def frames(*requests):
+    bodies = [r if isinstance(r, bytes) else json.dumps(r).encode() for r in requests]
+    return b"".join(struct.pack(">I", len(body)) + body for body in bodies)
+
+
+INPUTS = [
+    ("click", {"x": 10, "y": 10}),
+    ("move", {"x": 10, "y": 10}),
+    ("scroll", {"notches": 1}),
+    ("key", {"combo": "return"}),
+    ("type", {"text": "abc"}),
+]
+
+
+class WatchTest(MacTest):
+    def test_input_goes_ahead_while_the_watch_runs(self):
+        session = self.hello()
+        for op, args in INPUTS:
+            with self.subTest(op):
+                before = len(self.mac.posted())
+                self.assertTrue(self.finish(self.send(session, op, **args))["ok"])
+                self.assertGreater(len(self.mac.posted()), before)
+
+    def test_input_is_refused_when_the_watch_was_off_and_so_is_the_retry(self):
+        for op, args in INPUTS:
+            with self.subTest(op):
+                session = self.hello()
+                self.mac.advance(6)
+                before = len(self.mac.posted())
+                self.mac.do("tap_off")
+                self.assertRefused(self.finish(self.send(session, op, **args)))
+                self.assertRefused(self.finish(self.send(session, op, **args)))
+                self.mac.advance(4)
+                self.assertRefused(self.finish(self.send(session, op, **args)))
+                self.assertEqual(len(self.mac.posted()), before)
+                self.mac.advance(1.5)
+                self.assertTrue(self.finish(self.send(session, op, **args))["ok"])
+
+    def test_a_watch_the_timer_brought_back_still_holds_input(self):
+        session = self.hello()
+        self.mac.do("tap_off")
+        self.mac.advance(2.1)
+        self.assertRefused(self.send(session, "click", x=10, y=10))
+        self.assertEqual(self.mac.posted(), [])
+
+    def test_a_new_session_does_not_hide_that_the_watch_was_off(self):
+        self.mac.do("tap_off")
+        self.assertRefused(self.send(self.hello(), "click", x=10, y=10))
+        self.assertEqual(self.mac.posted(), [])
+
+    def test_input_is_refused_while_the_watch_cannot_start(self):
+        session = self.hello()
+        self.mac.set("tapCanStart", False)
+        self.mac.do("tap_off")
+        self.mac.advance(20)
+        self.assertRefused(self.send(session, "click", x=10, y=10))
+
+    def test_every_kind_of_owner_event_latches(self):
+        for kind in (
+            "mouseMoved", "leftMouseDragged", "rightMouseDragged", "otherMouseDragged", "leftMouseDown",
+            "rightMouseDown", "otherMouseDown", "scrollWheel", "keyDown", "flagsChanged",
+        ):
+            with self.subTest(kind):
+                session = self.hello()
+                self.mac.do("owner", kind, 300, 300)
+                self.assertTrue(self.send(session, "state").get("takeover"))
+
+
+class TypingTest(MacTest):
+    def test_nothing_is_typed_into_a_password_field_a_return_or_tab_moved_to(self):
+        for delay in (0, 0.05, 0.15):
+            for text in ("\nabcdefg", "user\nabcdefghijk", "user\tabcdefghijk"):
+                with self.subTest(text=text, delay=delay):
+                    self.mac.set("secure", False)
+                    self.mac.set("focusDelay", delay)
+                    self.assertRefused(self.type(self.hello(), text))
+                    self.assertEqual(self.mac.typed_into_password_field(), "")
+
+    def test_a_tab_pressed_as_a_key_settles_before_the_next_text(self):
+        session = self.hello()
+        self.mac.set("focusDelay", 0.1)
+        self.assertTrue(self.send(session, "key", combo="tab")["ok"])
+        self.assertRefused(self.type(session, "abc"))
+        self.assertEqual(self.mac.typed(), "")
+
+    def test_text_with_returns_and_tabs_arrives_whole(self):
+        text = "first line\nsecond\tcolumn\n\u00e9\U0001f600 end"
+        reply = self.type(self.hello(), text)
+        self.assertEqual((reply["ok"], reply.get("typed")), (True, len(text)))
+        self.assertEqual(self.mac.typed(), text)
+
+    def test_every_guard_stops_the_very_next_character(self):
+        guards = {
+            "secure input": lambda: self.mac.set("secure", True),
+            "stop file": lambda: self.mac.set("stopFile", True),
+            "locked screen": lambda: self.mac.set("locked", True),
+            "watch off": lambda: self.mac.do("tap_off"),
+            "owner key": lambda: self.mac.do("owner", "keyDown"),
+        }
+        for name, trip in guards.items():
+            with self.subTest(name):
+                for flag in ("secure", "stopFile", "locked"):
+                    self.mac.set(flag, False)
+                self.mac.advance(6)
+                session = self.hello()
+                job = self.send(session, "type", text="x" * 400)
+                self.mac.advance(0.101)
+                before = len(self.mac.posted())
+                trip()
+                self.assertRefused(self.finish(job))
+                self.assertEqual(len(self.mac.posted()), before)
+
+    def test_text_too_long_to_finish_is_refused_before_the_first_character(self):
+        reply = self.type(self.hello(), "x" * 8000)
+        self.assertFalse(reply["ok"])
+        self.assertEqual(self.mac.typed(), "")
+
+
+class OrphanTypingTest(MacTest):
+    def test_typing_ends_with_its_session(self):
+        session = self.hello()
+        self.send(session, "type", text="x" * 1000)
+        self.mac.advance(1)
+        self.send(session, "bye")
+        before = self.mac.typed()
+        self.assertTrue(before)
+        self.mac.advance(60)
+        self.assertEqual(self.mac.typed(), before)
+
+    def test_typing_ends_when_its_client_vanishes(self):
+        self.send(self.hello(), "type", text="x" * 2000)
+        self.mac.advance(3.1)
+        before = self.mac.typed()
+        self.assertTrue(before)
+        self.mac.advance(60)
+        self.assertEqual(self.mac.typed(), before)
+
+    def test_an_abandoned_job_stays_dead_when_its_client_asks_again(self):
+        job = self.send(self.hello(), "type", text="x" * 2000)
+        self.mac.advance(4)
+        before = self.mac.typed()
+        self.assertFalse(self.finish(job)["ok"])
+        self.mac.advance(60)
+        self.assertEqual(self.mac.typed(), before)
+
+    def test_no_input_starts_while_another_text_is_being_typed(self):
+        first = self.send(self.hello(), "type", text="A" * 200)
+        self.mac.advance(0.1)
+        second = self.hello()
+        for op, args in INPUTS:
+            with self.subTest(op):
+                self.assertRefused(self.finish(self.send(second, op, **args)))
+        self.assertTrue(self.finish(first)["ok"])
+        self.assertTrue(self.type(second, "B")["ok"])
+        self.assertEqual(self.mac.typed(), "A" * 200 + "B")
+
+    def test_a_retry_after_bye_does_not_interleave(self):
+        first = self.hello()
+        self.send(first, "type", text="A" * 200)
+        self.mac.advance(0.1)
+        self.send(first, "bye")
+        self.assertTrue(self.type(self.hello(), "B" * 50)["ok"])
+        self.mac.advance(10)
+        self.assertRegex(self.mac.typed(), "^A+B{50}$")
+
+    def test_a_client_that_times_out_stops_the_typing_before_it_says_bye(self):
+        self.mac.set("lag", 0.1)
+        with machands.Session("cli") as session:
+            with self.assertRaises(machands.HandsError):
+                session("type", text="A" * 2000)
+            before = self.mac.typed()
+            self.assertTrue(before)
+            self.mac.advance(60)
+            self.assertEqual(self.mac.typed(), before)
+
+
+class ServeTest(MacTest):
+    def serve(self, *requests):
+        out = self.piped(lambda: machands.serve(None), frames(*requests))
+        replies = []
+        while out:
+            (n,) = struct.unpack(">I", out[:4])
+            replies.append(json.loads(out[4:4 + n]))
+            out = out[4 + n:]
+        return replies
+
+    def test_a_timeout_ends_the_typing_and_the_retry_is_whole(self):
+        self.mac.set("lag", 0.1)
+        sent = []
+
+        def first_done():
+            if sent:
+                self.mac.set("lag", 0)
+            sent.append(len(self.mac.posted()))
+
+        self.when("type", first_done)
+        hello, timed_out, retry, state = self.serve(
+            {"op": "hello"}, {"op": "type", "text": "A" * 2000}, {"op": "type", "text": "B" * 500}, {"op": "state"}
+        )
+        self.assertFalse(timed_out["ok"])
+        self.assertIn("did not finish in time", timed_out["error"])
+        self.assertTrue(retry["ok"], retry)
+        self.assertTrue(state["ok"])
+        self.mac.advance(60)
+        self.assertRegex(self.mac.typed(), "^A+B{500}$")
+        self.assertEqual(self.mac.typed(since=sent[1]), "B" * 500)
+
+    def test_a_latched_session_stays_latched_after_a_long_idle(self):
+        steps = iter((lambda: self.mac.do("owner", "keyDown"), lambda: self.mac.advance(400)))
+        self.when("click", lambda: next(steps, lambda: None)())
+        click = {"op": "click", "x": 10, "y": 10}
+        replies = self.serve({"op": "hello"}, click, click, click, {"op": "state"})
+        for reply in replies[1:4]:
+            self.assertRefused(reply)
+        self.assertTrue(replies[4]["takeover"])
+        self.assertEqual(self.mac.posted(), [])
+
+    def test_a_session_lost_in_a_reload_reads_but_never_drives_again(self):
+        steps = iter((lambda: self.mac.do("owner", "keyDown"), self.reload_and_wait, lambda: self.mac.advance(10)))
+        self.when("click", lambda: next(steps, lambda: None)())
+        click = {"op": "click", "x": 10, "y": 10}
+        replies = self.serve({"op": "hello"}, click, click, click, {"op": "tree"})
+        for reply in replies[1:4]:
+            self.assertRefused(reply)
+        self.assertTrue(replies[4]["ok"])
+        self.assertEqual(self.mac.posted(), [])
+
+    def reload_and_wait(self):
+        self.mac.reload()
+        self.mac.advance(10)
+
+    def test_a_session_that_idled_without_a_takeover_resumes(self):
+        steps = iter((lambda: self.mac.advance(400),))
+        self.when("click", lambda: next(steps, lambda: None)())
+        hello, click = self.serve({"op": "hello"}, {"op": "click", "x": 10, "y": 10})
+        self.assertTrue(click["ok"], click)
+
+    def test_a_bad_frame_gets_an_error_and_the_next_one_is_served(self):
+        for bad in (b"[]", b"7", b"null", b"not json", b"\xff\xfe\xfd", b"[" * 200000):
+            with self.subTest(bad[:8]):
+                refused, state = self.serve(bad, {"op": "state"})
+                self.assertFalse(refused["ok"])
+                self.assertTrue(state["ok"])
+
+
+class MacPoll:
+    def __init__(self):
+        self.real = LINUX_POLL()
+
+    def register(self, stream, mask):
+        if mask:
+            self.real.register(stream, mask)
+
+    def poll(self, timeout):
+        gone = select.POLLHUP | select.POLLERR | select.POLLNVAL
+        return [(fd, select.POLLHUP if event & gone else event) for fd, event in self.real.poll(timeout)]
+
+
+class ListenerTest(MacTest):
+    SERVERS = {
+        "serve": lambda text: (lambda: machands.serve(None), frames({"op": "hello"}, {"op": "type", "text": text})),
+        "mcp": lambda text: (machands.mcp, json.dumps({
+            "id": 1, "method": "tools/call", "params": {"name": "type_text", "arguments": {"text": text}},
+        }).encode() + b"\n"),
+    }
+
+    def each_server(self, check):
+        for server, start in self.SERVERS.items():
+            for system, poll in (("Linux", LINUX_POLL), ("macOS", MacPoll)):
+                for full in (False, True):
+                    with self.subTest(server=server, poll=system, pipe_full=full):
+                        with mock.patch.object(machands.select, "poll", poll):
+                            check(start, full)
+
+    def fill_pipe(self):
+        os.set_blocking(self.writer.fileno(), False)
+        try:
+            while True:
+                self.filled += os.write(self.writer.fileno(), b"x")
+        except BlockingIOError:
+            os.set_blocking(self.writer.fileno(), True)
+
+    def drain_pipe(self):
+        while self.filled:
+            self.filled -= len(os.read(self.reader.fileno(), self.filled))
+
+    def while_typing(self, start, text, full, action):
+        before = len(self.mac.posted())
+        self.filled = 0
+
+        def begin():
+            if full:
+                self.fill_pipe()
+            self.mac.at_time.append((self.mac.clock() + 1, action))
+
+        with mock.patch.object(machands, "raw_call", machands.raw_call):
+            self.when("type", begin)
+            self.when("cancel", lambda: self.reader.closed or self.drain_pipe())
+            try:
+                self.piped(*start(text))
+            except (BrokenPipeError, ValueError):
+                self.assertTrue(self.reader.closed)
+        return self.mac.typed(since=before)
+
+    def test_typing_ends_when_nobody_reads_the_replies(self):
+        def check(start, full):
+            typed = self.while_typing(start, "A" * 4000, full, lambda: self.reader.close())
+            self.assertGreater(len(typed), 0)
+            self.assertLess(len(typed), 400)
+
+        self.each_server(check)
+
+    def test_a_client_that_reads_late_still_gets_its_whole_text(self):
+        def check(start, full):
+            typed = self.while_typing(start, "A" * 1000, full, self.drain_pipe)
+            self.assertEqual(typed, "A" * 1000)
+
+        self.each_server(check)
+
+
+class LatchTest(MacTest):
+    def test_the_frame_of_an_idle_latched_session_goes_away(self):
+        session = self.hello()
+        self.mac.do("owner", "keyDown")
+        self.assertEqual(self.mac.do("look")["frames"], 1)
+        self.mac.advance(400)
+        self.assertEqual(self.mac.do("look")["frames"], 0)
+        self.assertRefused(self.send(session, "click", x=10, y=10))
+
+
+class PasswordFieldTest(MacTest):
+    PASSWORD = "AXSecureTextField"
+
+    def setUp(self):
+        super().setUp()
+        self.session = self.hello()
+        self.field = next(n["id"] for n in self.tree() if n["role"] == "AXTextField")
+
+    def tree(self):
+        return self.finish(self.send(self.session, "tree"))["nodes"]
+
+    def test_a_plain_field_is_read_and_written(self):
+        for subrole, error in ((None, None), (None, "Attribute is not supported by target"), ("AXSearchField", None)):
+            with self.subTest(subrole=subrole, error=error):
+                self.mac.do("subrole", subrole, error)
+                self.assertTrue(self.send(self.session, "ax_set_value", id=self.field, text="new")["ok"])
+                self.assertEqual(self.send(self.session, "ax_value", id=self.field).get("value"), "new")
+
+    def test_a_field_that_became_a_password_field_is_neither_read_nor_written(self):
+        self.mac.do("subrole", self.PASSWORD)
+        self.assertRefused(self.send(self.session, "ax_set_value", id=self.field, text="new"))
+        self.assertNotIn("value", self.send(self.session, "ax_value", id=self.field))
+        self.assertEqual(self.mac.do("look")["field"], "hunter2")
+
+    def test_a_field_that_cannot_be_checked_is_neither_read_nor_written(self):
+        self.mac.do("subrole", None, "Messaging failed")
+        self.assertRefused(self.send(self.session, "ax_set_value", id=self.field, text="new"))
+        self.assertRefused(self.send(self.session, "ax_value", id=self.field))
+        self.assertEqual(self.mac.do("look")["field"], "hunter2")
+        self.assertNotIn("hunter2", json.dumps(self.tree()))
+        self.assertNotIn("hunter2", json.dumps(self.send(self.session, "focused")))
+
+
+class McpTest(MacTest):
+    def talk(self, *lines):
+        out = self.piped(machands.mcp, b"".join(line + b"\n" for line in lines))
+        return [json.loads(line) for line in out.splitlines()]
+
+    def test_a_bad_message_does_not_end_the_server(self):
+        ping = b'{"jsonrpc":"2.0","id":9,"method":"ping"}'
+        for bad in (
+            b"[]", b"7", b"null", b"not json", b"\xff\xfe", b"[" * 200000,
+            b'{"id":1,"method":"initialize","params":[1]}', b'{"id":1,"method":"tools/call","params":[1]}',
+            b'{"id":1,"method":"tools/call","params":{"name":"click","arguments":[1]}}',
+        ):
+            with self.subTest(bad[:60]):
+                self.assertEqual(self.talk(bad, ping)[-1], {"jsonrpc": "2.0", "id": 9, "result": {}})
+
+    def test_both_halves_state_one_version(self):
+        reply = self.talk(b'{"id":1,"method":"initialize"}')[0]
+        self.assertEqual(reply["result"]["serverInfo"]["version"], self.mac.raw({"op": "doctor"})["version"])
+
+
+if __name__ == "__main__":
+    unittest.main()

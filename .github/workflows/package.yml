@@ -14,3 +14,14 @@ jobs:
     uses: MasonRhodesDev/packaging-workflows/.github/workflows/arch-package.yml@v1
     with:
       pkgbuild-dir: packaging/arch
+
+  machands:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.9"
+      - run: sudo apt-get update && sudo apt-get install -y lua5.4
+      - run: luac5.4 -p macos/machands.lua
+      - run: python3 -m unittest discover -v -s tests/macos

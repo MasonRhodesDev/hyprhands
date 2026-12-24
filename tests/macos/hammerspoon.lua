@@ -1,0 +1,321 @@
+local unpackArgs = table.unpack
+
+local mac = {
+  clock = 1000000,
+  lag = 0,
+  secure = false,
+  locked = false,
+  stopFile = false,
+  tapCanStart = true,
+  focusDelay = nil,
+}
+
+local posted, timers, taps, frames, dispatched = {}, {}, {}, {}, {}
+local timerCount = 0
+
+local json = {}
+
+local ESCAPES = { ['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
+
+local function decodeAt(s, i)
+  i = string.find(s, "%S", i) or error("unexpected end")
+  local c = string.sub(s, i, i)
+  if c == "{" or c == "[" then
+    local out, count, close = {}, 0, c == "{" and "}" or "]"
+    i = string.find(s, "%S", i + 1) or error("unexpected end")
+    if string.sub(s, i, i) == close then return out, i + 1 end
+    while true do
+      local key, value
+      if c == "{" then
+        key, i = decodeAt(s, i)
+        i = select(2, string.find(s, "^%s*:", i)) or error("expected a colon")
+        i = i + 1
+      else
+        count = count + 1
+        key = count
+      end
+      value, i = decodeAt(s, i)
+      out[key] = value
+      i = string.find(s, "%S", i) or error("unexpected end")
+      local mark = string.sub(s, i, i)
+      if mark == close then return out, i + 1 end
+      if mark ~= "," then error("expected a comma") end
+      i = i + 1
+    end
+  elseif c == '"' then
+    local out, high = {}, nil
+    i = i + 1
+    while true do
+      c = string.sub(s, i, i)
+      if c == "" then error("unexpected end") end
+      if c == '"' then return table.concat(out), i + 1 end
+      if c ~= "\\" then
+        out[#out + 1] = c
+        i = i + 1
+      elseif string.sub(s, i + 1, i + 1) == "u" then
+        local code = tonumber(string.sub(s, i + 2, i + 5), 16)
+        i = i + 6
+        if code >= 0xd800 and code < 0xdc00 then
+          high = code
+        elseif high and code >= 0xdc00 and code < 0xe000 then
+          out[#out + 1] = utf8.char(0x10000 + (high - 0xd800) * 0x400 + code - 0xdc00)
+          high = nil
+        else
+          out[#out + 1] = utf8.char(code)
+        end
+      else
+        out[#out + 1] = ESCAPES[string.sub(s, i + 1, i + 1)] or error("bad escape")
+        i = i + 2
+      end
+    end
+  end
+  for word, value in pairs({ ["true"] = true, ["false"] = false }) do
+    if string.sub(s, i, i + #word - 1) == word then return value, i + #word end
+  end
+  if string.sub(s, i, i + 3) == "null" then return nil, i + 4 end
+  local number = string.match(s, "^-?[%d.]+[eE]?[+-]?%d*", i) or error("unexpected character")
+  return tonumber(number), i + #number
+end
+
+function json.decode(s)
+  local value, i = decodeAt(s, 1)
+  if string.find(s, "%S", i) then error("trailing characters") end
+  return value
+end
+
+function json.encode(value)
+  if type(value) == "string" then
+    return '"' .. string.gsub(value, '[%c"\\]', function(c) return string.format("\\u%04x", string.byte(c)) end) .. '"'
+  elseif type(value) ~= "table" then
+    return tostring(value)
+  end
+  local parts = {}
+  if next(value) == nil or #value > 0 then
+    for _, item in ipairs(value) do parts[#parts + 1] = json.encode(item) end
+    return "[" .. table.concat(parts, ",") .. "]"
+  end
+  for k, item in pairs(value) do parts[#parts + 1] = json.encode(tostring(k)) .. ":" .. json.encode(item) end
+  return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function after(delay, fn)
+  timerCount = timerCount + 1
+  local timer = { at = mac.clock + delay, order = timerCount, fn = fn }
+  function timer:stop() self.stopped = true end
+  timers[#timers + 1] = timer
+  return timer
+end
+
+local function deliver()
+  while #dispatched > 0 do
+    local event = table.remove(dispatched, 1)
+    for _, tap in ipairs(taps) do
+      if tap.enabled and tap.watches[event.kind] then tap.fn(event) end
+    end
+  end
+end
+
+local function advance(seconds)
+  local target = mac.clock + seconds
+  deliver()
+  while true do
+    local due, index
+    for i, t in ipairs(timers) do
+      if not due or t.at < due.at or (t.at == due.at and t.order < due.order) then due, index = t, i end
+    end
+    if not due or due.at > target then break end
+    table.remove(timers, index)
+    mac.clock = math.max(mac.clock, due.at)
+    if not due.stopped then
+      due.fn()
+      deliver()
+    end
+  end
+  mac.clock = math.max(mac.clock, target)
+end
+
+local eventMethods = {}
+eventMethods.__index = eventMethods
+function eventMethods:getProperty(name) return self.props[name] or 0 end
+function eventMethods:setProperty(name, value) self.props[name] = value return self end
+function eventMethods:getType() return self.kind end
+function eventMethods:setUnicodeString(text) self.text = text return self end
+function eventMethods:post()
+  posted[#posted + 1] = {
+    kind = self.kind, key = self.key, text = self.text, at = mac.clock, secure = mac.secure,
+  }
+  dispatched[#dispatched + 1] = self
+  local movesFocus = self.key == "return" or self.key == "tab" or self.text == "\t" or self.text == "\r"
+  if mac.focusDelay and self.kind == "keyDown" and movesFocus then
+    after(mac.focusDelay, function() mac.secure = true end)
+  end
+end
+
+local function newEvent(kind, fields)
+  local event = setmetatable({ kind = kind, props = {} }, eventMethods)
+  for k, v in pairs(fields or {}) do event[k] = v end
+  return event
+end
+
+local tapMethods = {}
+tapMethods.__index = tapMethods
+function tapMethods:start() self.enabled = mac.tapCanStart return self end
+function tapMethods:stop() self.enabled = false return self end
+function tapMethods:isEnabled() return self.enabled end
+
+local elementMethods = {}
+elementMethods.__index = elementMethods
+function elementMethods:attributeValue(name)
+  if self.errors[name] then return nil, self.errors[name] end
+  return self.attributes[name]
+end
+function elementMethods:setAttributeValue(name, value) self.attributes[name] = value return self end
+function elementMethods:actionNames() return { "AXPress" } end
+function elementMethods:performAction() return self end
+function elementMethods:setTimeout() return self end
+
+local function newElement(attributes)
+  return setmetatable({ attributes = attributes, errors = {} }, elementMethods)
+end
+
+local field = newElement({ AXRole = "AXTextField", AXTitle = "Account", AXValue = "hunter2" })
+local appElement = newElement({ AXRole = "AXApplication", AXTitle = "App", AXChildren = { field } })
+local systemElement = newElement({ AXFocusedUIElement = field })
+
+local screen = {}
+function screen:fullFrame() return { x = 0, y = 0, w = 1440, h = 900 } end
+function screen:currentMode() return { scale = 2 } end
+function screen:name() return "Screen" end
+function screen:id() return 1 end
+
+local app = {}
+function app:name() return "App" end
+function app:bundleID() return "app.example" end
+function app:pid() return 1 end
+function app:focusedWindow() return nil end
+function app:mainWindow() return nil end
+
+local function newCanvas(frame)
+  local canvas = {}
+  if frame.w == 1440 then frames[canvas] = true end
+  function canvas:delete() frames[canvas] = nil end
+  return setmetatable(canvas, {
+    __index = function(_, name) if type(name) == "string" then return function() end end end,
+  })
+end
+
+local function named(names)
+  local out = {}
+  for name in string.gmatch(names, "%S+") do out[name] = name end
+  return out
+end
+
+local keyMap = named("return tab escape delete space a b c h")
+
+hs = {
+  json = json,
+  processInfo = { version = "stub" },
+  accessibilityState = function() return true end,
+  screenRecordingState = function() return true end,
+  caffeinate = { sessionProperties = function() return { CGSSessionScreenIsLocked = mac.locked } end },
+  fs = {
+    mkdir = function() return true end,
+    attributes = function(path)
+      if mac.stopFile and string.sub(path, -5) == "/stop" then return { mode = "file" } end
+    end,
+  },
+  fnutils = { map = function(list, fn)
+    local out = {}
+    for i, v in ipairs(list) do out[i] = fn(v) end
+    return out
+  end },
+  timer = {
+    secondsSinceEpoch = function() return mac.clock end,
+    usleep = function(us) mac.clock = mac.clock + us / 1e6 end,
+    doAfter = after,
+    doEvery = function(period, fn)
+      local every = {}
+      local function tick()
+        if every.stopped then return end
+        fn()
+        after(period, tick)
+      end
+      after(period, tick)
+      function every:stop() self.stopped = true end
+      return every
+    end,
+  },
+  mouse = { absolutePosition = function() return mac.pointer or { x = 700, y = 400 } end },
+  screen = { mainScreen = function() return screen end, allScreens = function() return { screen } end },
+  canvas = { windowLevels = { screenSaver = 1 }, new = newCanvas },
+  keycodes = { map = keyMap },
+  window = { focusedWindow = function() return nil end },
+  application = { frontmostApplication = function() return app end },
+  axuielement = {
+    systemWideElement = function() return systemElement end,
+    applicationElement = function() return appElement end,
+  },
+  eventtap = {
+    isSecureInputEnabled = function() return mac.secure end,
+    new = function(kinds, fn)
+      local tap = setmetatable({ fn = fn, watches = {}, enabled = false }, tapMethods)
+      for _, kind in ipairs(kinds) do tap.watches[kind] = true end
+      taps[#taps + 1] = tap
+      return tap
+    end,
+    event = {
+      types = named([[mouseMoved leftMouseDown leftMouseUp rightMouseDown rightMouseUp otherMouseDown otherMouseUp
+        leftMouseDragged rightMouseDragged otherMouseDragged keyDown keyUp flagsChanged scrollWheel]]),
+      properties = named("eventSourceUserData mouseEventClickState"),
+      newMouseEvent = function(kind, point) return newEvent(kind, { point = point }) end,
+      newKeyEvent = function(_, key, down) return newEvent(down and "keyDown" or "keyUp", { key = key }) end,
+      newScrollEvent = function() return newEvent("scrollWheel") end,
+    },
+  },
+}
+
+function hs.coroutineApplicationYield(delay)
+  local thread, isMain = coroutine.running()
+  if isMain then error("attempt to yield from outside a coroutine", 2) end
+  after((delay or 0) + mac.lag, function() assert(coroutine.resume(thread)) end)
+  coroutine.yield()
+end
+
+os.execute = function() return true end
+
+local commands = {}
+
+function commands.load(path)
+  for _, tap in ipairs(taps) do tap:stop() end
+  timers, taps, frames, dispatched = {}, {}, {}, {}
+  Machands = dofile(path)
+end
+
+function commands.call(body) return Machands.call(body) end
+function commands.advance(seconds) advance(seconds) end
+function commands.clock() return mac.clock end
+function commands.set(name, value) mac[name] = value end
+function commands.tap_off() for _, tap in ipairs(taps) do tap:stop() end end
+function commands.subrole(value, err)
+  field.attributes.AXSubrole = value
+  field.errors.AXSubrole = err
+end
+
+function commands.owner(kind, x, y)
+  if x then mac.pointer = { x = x, y = y } end
+  dispatched[#dispatched + 1] = newEvent(kind)
+  deliver()
+end
+
+function commands.look()
+  local shown = 0
+  for _ in pairs(frames) do shown = shown + 1 end
+  return { posted = posted, frames = shown, field = field.attributes.AXValue }
+end
+
+for line in io.lines() do
+  local request = json.decode(line)
+  local ok, value = pcall(commands[request["do"]], unpackArgs(request.args, 1, request.n))
+  io.write(json.encode({ ok = ok, value = value }), "\n")
+  io.flush()
+end
