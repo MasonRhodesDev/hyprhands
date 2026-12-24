@@ -111,6 +111,7 @@ local front = {}
 
 local function resetFront()
   front.queue, front.landed, front.busyUntil, front.asked, front.longestWait = {}, {}, 0, 0, 0
+  front.pid = 1
 end
 
 resetFront()
@@ -135,6 +136,8 @@ end
 
 local function answer(element)
   front.asked = front.asked + 1
+  if front.asked == mac.secureAtRequest then mac.secure = true end
+  if front.asked == mac.ownerAtRequest then dispatched[#dispatched + 1] = mac.newEvent("keyDown") end
   if mac.noAccessibility then return false end
   local wait = math.min(math.max(0, front.busyUntil - mac.clock), element.timeout or 0.25)
   front.longestWait = math.max(front.longestWait, wait)
@@ -221,6 +224,8 @@ local function newEvent(kind, fields)
   return event
 end
 
+mac.newEvent = newEvent
+
 local tapMethods = {}
 tapMethods.__index = tapMethods
 function tapMethods:start() self.enabled = mac.tapCanStart return self end
@@ -258,7 +263,7 @@ function screen:id() return 1 end
 local app = {}
 function app:name() return "App" end
 function app:bundleID() return "app.example" end
-function app:pid() return 1 end
+function app:pid() return front.pid end
 function app:focusedWindow() return nil end
 function app:mainWindow() return nil end
 
@@ -275,6 +280,21 @@ local function named(names)
   local out = {}
   for name in string.gmatch(names, "%S+") do out[name] = name end
   return out
+end
+
+local function openApp()
+  after(mac.opens.after, function()
+    front.pid = front.pid + 1
+    if mac.opens.answersEarly then
+      after(mac.opens.stall, function() mac.secure = true end)
+      return
+    end
+    front.busyUntil = mac.clock + mac.opens.stall
+    after(mac.opens.stall, function()
+      mac.secure = true
+      handleQueue()
+    end)
+  end)
 end
 
 local keyMap = named("return tab escape delete space a b c h cmd alt ctrl shift fn")
@@ -315,6 +335,7 @@ hs = {
   mouse = { absolutePosition = function() return mac.pointer or { x = 700, y = 400 } end },
   screen = { mainScreen = function() return screen end, allScreens = function() return { screen } end },
   canvas = { windowLevels = { screenSaver = 1 }, new = newCanvas },
+  task = { new = function() return { start = openApp } end },
   keycodes = { map = keyMap },
   window = { focusedWindow = function() return nil end },
   application = { frontmostApplication = function() return app end },

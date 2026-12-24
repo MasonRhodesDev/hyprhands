@@ -413,6 +413,7 @@ class OrphanTypingTest(MacTest):
         self.mac.advance(10)
         self.assertRegex(self.mac.typed(), "^A+B{50}$")
 
+    @mock.patch.object(machands, "JOB_TIMEOUT", 10)
     def test_a_client_that_times_out_stops_the_typing_before_it_says_bye(self):
         self.mac.set("lag", 0.1)
         with machands.Session("cli") as session:
@@ -434,6 +435,7 @@ class ServeTest(MacTest):
             out = out[4 + n:]
         return replies
 
+    @mock.patch.object(machands, "JOB_TIMEOUT", 10)
     def test_a_timeout_ends_the_typing_and_the_retry_is_whole(self):
         self.mac.set("lag", 0.1)
         sent = []
@@ -668,6 +670,54 @@ class SlowAppTest(MacTest):
                 self.assertRefused(self.type(session, self.SECRET))
                 self.mac.advance(5)
                 self.assertEqual(self.landed(True), "")
+
+    def test_no_character_reaches_a_password_field_of_an_app_that_was_just_opened(self):
+        for op in ("launch", "spawn"):
+            for appears, waits in ((0.1, 0), (0.1, 0.05), (0.5, 0.8)):
+                with self.subTest(op=op, appears=appears, waits=waits):
+                    session = self.stalling_app(0, False)
+                    self.mac.set("opens", {"after": appears, "stall": 1})
+                    self.assertTrue(self.send(session, op, app="App")["ok"])
+                    self.mac.advance(waits)
+                    self.assertRefused(self.type(session, self.SECRET))
+                    self.mac.advance(5)
+                    self.assertEqual(self.landed(True), "")
+
+    def test_two_answers_from_two_apps_are_not_enough(self):
+        for step in range(5):
+            appears = 0.205 + step * 0.005
+            with self.subTest(appears=appears):
+                session = self.stalling_app(0, False)
+                self.mac.set("opens", {"after": appears, "stall": 0.02, "answersEarly": True})
+                self.assertTrue(self.send(session, "launch", app="App")["ok"])
+                self.assertRefused(self.type(session, self.SECRET))
+                self.assertEqual(self.landed(True) + self.landed(False), "")
+
+    def test_the_guards_hold_after_the_last_answer(self):
+        for guard in ("secureAtRequest", "ownerAtRequest"):
+            with self.subTest(guard):
+                session = self.stalling_app(0, False)
+                self.mac.set(guard, 4)
+                self.assertTrue(self.send(session, "key", combo="tab")["ok"])
+                self.assertRefused(self.type(session, self.SECRET))
+                self.assertEqual(self.landed(True) + self.landed(False), "")
+                self.mac.set(guard, 0)
+
+    def test_text_with_many_waits_ends_with_a_count_before_the_client_gives_up(self):
+        self.mac.set("lag", 0.005)
+        for lines, width, stall in ((60, 20, 0.5), (40, 40, 0.5), (12, 40, 2.9)):
+            with self.subTest(lines=lines, width=width, stall=stall):
+                self.stalling_app(stall, False)
+                text = ("x" * width + "\n") * lines
+                before = len(self.mac.posted())
+                with self.assertRaises(machands.HandsError) as stopped:
+                    with machands.Session("cli") as session:
+                        session("type", text=text)
+                count = len(self.mac.typed(since=before))
+                self.assertGreater(count, 0)
+                self.assertIn("after %d of %d characters" % (count, len(text)), str(stopped.exception))
+                self.mac.advance(60)
+                self.assertEqual(len(self.mac.typed(since=before)), count)
 
     def test_text_goes_on_whole_once_a_stalled_app_answers(self):
         text = "user\n" + self.SECRET + "\t" + self.SECRET

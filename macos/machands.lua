@@ -24,8 +24,8 @@ local CAPTURE_SETTLE = 0.06
 local TYPE_PACE = 0.003
 local TYPE_COST = 0.008
 local TYPE_SECONDS = 24
+local TYPE_LIMIT = 28
 local FOCUS_SETTLE = 0.2
-local ANSWERS_NEEDED = 2
 local ANSWER_TIMEOUT = 0.05
 local ANSWER_GAP = 0.03
 local ANSWER_LIMIT = 3
@@ -613,39 +613,47 @@ local function typeChar(s, ch)
   if string.find(ch, "%c") then focusMayMove() end
 end
 
+local function typingStopped(job, why)
+  error(string.format("the typing stopped after %d of %d characters: %s", job.typed, job.length, why))
+end
+
 local function pause(s, job, delay)
   hs.coroutineApplicationYield(delay)
-  if not stillTyping(job) then error("the typing stopped: " .. job.ended) end
+  if not stillTyping(job) then typingStopped(job, job.ended) end
+  if now() - job.started > TYPE_LIMIT then typingStopped(job, "it took longer than " .. TYPE_LIMIT .. "s") end
   refuseInput(s, job)
 end
 
-local function frontAppAnswers()
+local function answeringApp()
   local app = hs.application.frontmostApplication()
   local root = app and hs.axuielement.applicationElement(app)
-  if not root then return false end
+  if not root then return nil end
   root:setTimeout(ANSWER_TIMEOUT)
   local el, err = root:attributeValue("AXFocusedUIElement")
-  if err and err ~= NO_SUCH_ATTRIBUTE then return false end
-  if not el then return true end
+  if err and err ~= NO_SUCH_ATTRIBUTE then return nil end
+  if not el then return app:pid() end
   el:setTimeout(ANSWER_TIMEOUT)
   local subrole, unread = subroleOf(el)
   if subrole == PASSWORD_FIELD then error("refused: a password field has the keyboard, and it is the owner's") end
-  return not unread
+  if unread then return nil end
+  return app:pid()
 end
 
-local function focusSettled(s, job)
+local function awaitFocus(s, job)
   pause(s, job, math.max(TYPE_PACE, focusMovedAt + FOCUS_SETTLE - now()))
   local deadline = now() + ANSWER_LIMIT
-  local answers = 0
+  local answered = nil
   while true do
-    answers = frontAppAnswers() and answers + 1 or 0
-    if answers == ANSWERS_NEEDED then break end
-    if now() > deadline then return false end
+    local app = answeringApp()
+    if app and app == answered then break end
+    answered = app
+    if now() > deadline then
+      typingStopped(job, "the app in front did not answer for " .. ANSWER_LIMIT .. "s, so the focus is unknown")
+    end
     pause(s, job, ANSWER_GAP)
   end
-  refuseInput(s, job)
+  pause(s, job, TYPE_PACE)
   focusMoving = false
-  return true
 end
 
 local function startJob(work, typist)
@@ -895,17 +903,11 @@ function ops.type(req)
   refuseInput(s)
   return startJob(function(job)
     typing = job
-    local typed = 0
+    job.typed, job.length = 0, length
     for _, code in utf8.codes(text) do
-      if not focusMoving then
-        pause(s, job, TYPE_PACE)
-      elseif not focusSettled(s, job) then
-        error(string.format(
-          "the typing stopped after %d of %d characters: the app in front did not answer for %ds, so the focus is unknown",
-          typed, length, ANSWER_LIMIT))
-      end
+      if focusMoving then awaitFocus(s, job) else pause(s, job, TYPE_PACE) end
       typeChar(s, utf8.char(code))
-      typed = typed + 1
+      job.typed = job.typed + 1
     end
     return { typed = length }
   end, s)
@@ -937,6 +939,7 @@ function ops.launch(req)
     for _, a in ipairs(req.args) do args[#args + 1] = tostring(a) end
   end
   hs.task.new("/usr/bin/open", nil, args):start()
+  focusMayMove()
   return {}
 end
 ops.spawn = ops.launch
@@ -944,7 +947,7 @@ ops.spawn = ops.launch
 function ops.result(req)
   local j = jobs[req.job]
   if not j then error("no job " .. tostring(req.job)) end
-  if j.typist and not j.result and not stillTyping(j) then error("the typing stopped: " .. j.ended) end
+  if j.typist and not j.result and not stillTyping(j) then typingStopped(j, j.ended) end
   j.polled = now()
   if not j.result then return { pending = req.job } end
   jobs[req.job] = nil
