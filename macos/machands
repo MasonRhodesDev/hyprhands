@@ -6,7 +6,9 @@ Accessibility grants. Coordinates are logical points of the driven screen, origi
   machands shot [--out F] [--native]   capture the screen to a file and print its path
   machands click X Y [--right] [--double]
   machands move X Y
-  machands type TEXT                   into the window that open, click, key or press put in front
+  machands type TEXT                   into the window that open, click, key or press put in front;
+                                       refused if another has the focus: click the window or open
+                                       its app again, then send the text
   machands key COMBO                   e.g. cmd+space, return, cmd+shift+t
   machands scroll NOTCHES [--at X Y]   positive scrolls down
   machands tree [--all] [--json]       labelled controls of the front app, with ids
@@ -330,7 +332,7 @@ TOOLS = [
     },
     {
         "name": "type_text",
-        "description": "Type text into the window that open_app or your last click, key or press put in front. Refused when another window has the focus, and while macOS secure input is on (a password field). An error says how many characters were typed; look at the screen, then open the app or click the window again before you send the rest.",
+        "description": "Type text into the window that open_app or your last click, key or press put in front. Refused when another window has the focus, and while macOS secure input is on (a password field). If it says that the text is for another window, click the window or call open_app again, then send the text. An error says how many characters were typed; the last ones may be in the other window, so look at the screen before you send the rest.",
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
     },
     {

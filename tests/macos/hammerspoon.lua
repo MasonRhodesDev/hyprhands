@@ -224,7 +224,7 @@ function eventMethods:setUnicodeString(text) self.text, self.flags = text, {} re
 function eventMethods:post()
   posted[#posted + 1] = {
     kind = self.kind, key = self.key, text = self.text, at = mac.clock, secure = mac.secure,
-    flags = sorted(self.flags), tag = self.props.eventSourceUserData, pid = front.pid, window = front.windows,
+    flags = sorted(self.flags), tag = self.props.eventSourceUserData, pid = front.pid, window = front.windows, panel = mac.panel,
     busy = mac.clock < front.busyUntil,
   }
   press(self)
@@ -252,11 +252,12 @@ function tapMethods:isEnabled() return self.enabled end
 local elementMethods = {}
 elementMethods.__index = elementMethods
 function elementMethods:attributeValue(name)
-  if self.inApp and not answer(self) then return nil, "Messaging failed" end
+  if (self.inApp or name == "AXFocusedApplication") and not answer(self) then return nil, "Messaging failed" end
   if self.errors[name] then return nil, self.errors[name] end
   return self.attributes[name]
 end
 function elementMethods:setAttributeValue(name, value) self.attributes[name] = value return self end
+function elementMethods:pid() return self.process or front.pid end
 function elementMethods:actionNames() return { "AXPress" } end
 function elementMethods:performAction() return self end
 function elementMethods:setTimeout(seconds) self.timeout = seconds return self end
@@ -268,6 +269,12 @@ end
 local field = newElement({ AXRole = "AXTextField", AXTitle = "Account", AXValue = "hunter2" })
 local appElement = newElement({ AXRole = "AXApplication", AXTitle = "App", AXChildren = { field } })
 local systemElement = newElement({ AXFocusedUIElement = field })
+setmetatable(systemElement.attributes, { __index = function(_, name)
+  if name ~= "AXFocusedApplication" then return nil end
+  local holder = newElement({})
+  holder.process = mac.panel
+  return holder
+end })
 appElement.attributes.AXFocusedUIElement = field
 appElement.inApp, field.inApp = true, true
 showWindow()
@@ -377,7 +384,10 @@ hs = {
       return { application = function() return app end, focus = function() after(mac.bringAfter or 0, showNamed) end }
     end,
   },
-  application = { frontmostApplication = function() return app end },
+  application = {
+    frontmostApplication = function() return app end,
+    applicationForPID = function() return { name = function() return "Panel" end } end,
+  },
   axuielement = {
     systemWideElement = function() return systemElement end,
     applicationElement = function() return appElement end,

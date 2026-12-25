@@ -201,12 +201,13 @@ Mac meanwhile, `open` fails and the next text is refused. All other input is ref
 being opened. After a click, a key, a press or a focus change by machands, the target is the window
 that is in front once the app has answered. `type` has no option for the target. It refuses the text
 if another window has the focus, also when the owner switched on purpose, and it never brings the
-target back. Open the app or click the window again to go on. If machands has not opened, clicked or
+target back. Click the window or `open` its app again, then send the text. If machands has not opened, clicked or
 pressed anything since it was loaded, the target is the window in front when the text starts.
 
 Before every character, typing checks all of the above and that the target's app is in front. At every
-second character it also asks that app for its focused window, and less often if the app takes long to
-answer. An app that is busy does not answer, so typing waits. One character can already be on its way
+second character it also asks for that app's focused window and for the app that holds the keyboard,
+and less often if the app takes long to answer. The second question is for panels such as Spotlight,
+which take the keyboard while another app stays in front. An app that is busy does not answer, so typing waits. One character can already be on its way
 then. If no answer comes within 3 seconds, typing stops. After
 a Return, a tab, a key, a click, or an opened app it first waits 0.2 seconds so that focus can move,
 and asks for the focused element until the app has answered twice. If that is a password field, typing
@@ -215,7 +216,7 @@ stops. Every refusal and every stop says `typed N of M characters`.
 What this does not catch:
 
 - The last characters before the stop can reach whatever took the focus. Tests saw up to one in another
-  app and up to four in a second window of the same app. If the app takes long to answer (20 to 40 ms),
+  app, two in a panel, and four in a second window of the same app. If the app takes long to answer (20 to 40 ms),
   about 0.1 seconds of text can reach its second window. N counts these characters too, so look at the
   field before you send the rest.
 - A password field that takes the focus by itself, without a Return, a tab or a click. Tests saw up to
@@ -231,7 +232,6 @@ What this does not catch:
 - An app that never reports a focused window. Only the app is checked there, not the window, and `open`
   takes 3 seconds longer. An app without an accessibility server gets no text at all, because it looks
   like one that is busy.
-- A panel that takes the keyboard without being the app in front, such as Spotlight.
 - An app that answers before it has moved the focus, for example a page that opens a password field a
   second later.
 - Two agents at once. There is one target, so the last `open` or click sets it for both.

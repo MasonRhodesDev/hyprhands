@@ -585,18 +585,27 @@ local function frontApp()
   return app and { app = app, pid = app:pid(), name = app:name() or "an app without a name" }
 end
 
+local function askHolder()
+  local system = hs.axuielement.systemWideElement()
+  system:setTimeout(ANSWER_TIMEOUT)
+  local holder, err = system:attributeValue("AXFocusedApplication")
+  system:setTimeout(AX_TIMEOUT)
+  return holder and holder:pid(), not err or ANSWERS_WITHOUT_VALUE[err] == true
+end
+
 local function askWindow(front)
   front.root = hs.axuielement.applicationElement(front.app)
   if not front.root then return false end
   front.root:setTimeout(ANSWER_TIMEOUT)
   local window, err = front.root:attributeValue("AXFocusedWindow")
   if err and not ANSWERS_WITHOUT_VALUE[err] then return false end
-  front.window = window
-  return true
+  local holder, answered = askHolder()
+  front.window, front.holder = window, holder or front.pid
+  return answered
 end
 
 local function sameWindow(a, b)
-  return a.pid == b.pid and a.window == b.window
+  return a.pid == b.pid and a.window == b.window and a.holder == b.holder
 end
 
 local function setTarget(front)
@@ -705,10 +714,13 @@ end
 
 local function refuseOtherWindow(job, front)
   local where = front and front.name .. " is in front" or "no app is in front"
-  if front and front.pid == target.pid then where = "another window of " .. front.name .. " has the focus" end
+  if front and front.pid == target.pid then
+    local holder = front.holder ~= target.holder and hs.application.applicationForPID(front.holder)
+    where = holder and holder:name() .. " has the keyboard" or "another window of " .. front.name .. " has the focus"
+  end
   if job.typed > 0 then where = where .. " and may have got the last characters" end
   error("refused: the text is for a window of " .. target.name .. ", but " .. where
-    .. "; open the app or click the window first")
+    .. "; click the window or open its app again, then send the text")
 end
 
 local function inTargetApp(s, job)
@@ -1034,7 +1046,7 @@ local function typeText(s, job, text)
   typing = job
   stopSettling()
   if targetUnknown then
-    error("refused: the window for the text is not known (" .. targetUnknown .. "); open the app or click the window first")
+    error("refused: the window for the text is not known (" .. targetUnknown .. "); click the window or open its app, then send the text")
   end
   for _, code in utf8.codes(text) do
     if focusMoving then awaitFocus(s, job) else rest(job, TYPE_PACE) end
@@ -1084,7 +1096,7 @@ local function awaitFront(s, job, arrived)
         job.awaits, OPEN_LIMIT, current and current.name or "no app"))
     end
     local front = arrived(current)
-    if front and not askWindow(front) then front = nil end
+    if front and not (askWindow(front) and front.holder == front.pid) then front = nil end
     if not (front and seen and sameWindow(front, seen)) then
       seen, since = front, now()
     elseif front.window or now() - since > WINDOWLESS_AFTER then

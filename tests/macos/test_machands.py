@@ -694,7 +694,7 @@ class SlowAppTest(MacTest):
                 self.assertEqual(self.landed(True) + self.landed(False), "")
 
     def test_the_guards_hold_after_the_last_answer(self):
-        for guard, request in [(g, n) for g in ("secureAtRequest", "ownerAtRequest") for n in range(1, 7)]:
+        for guard, request in [(g, n) for g in ("secureAtRequest", "ownerAtRequest") for n in range(1, 9)]:
             with self.subTest(guard, request=request):
                 session = self.stalling_app(0, False)
                 self.mac.set(guard, request)
@@ -820,7 +820,7 @@ class SlowAppTest(MacTest):
                 self.mac.set("answerTime", answer)
                 started = self.mac.clock()
                 self.assertEqual(self.type(session, "x" * 1500).get("typed"), 1500)
-                self.assertLess(self.mac.clock() - started, 20)
+                self.assertLess(self.mac.clock() - started, 24)
                 self.mac.set("answerTime", None)
                 self.mac.set("lag", 0)
 
@@ -1033,6 +1033,36 @@ class TargetTest(MacTest):
         self.mac.do("other_app", "Other")
         self.assertRefused(self.finish(job))
         self.assertEqual(self.received(), before)
+
+    def test_a_panel_that_takes_the_keyboard_without_its_app_in_front(self):
+        for at in (0.3, 0.303, 0.7, 0.703):
+            with self.subTest(at=at):
+                session = self.fresh()
+                before = len(self.mac.posted())
+                job = self.send(session, "type", text="x" * 400)
+                self.mac.advance(at)
+                self.mac.set("panel", 77)
+                reply = self.finish(job)
+                self.assertRefused(reply)
+                self.assertIn("Panel has the keyboard", reply["error"])
+                events = [e for e in self.mac.posted()[before:] if e["kind"] == "keyDown"]
+                self.assertTyped(reply, len(events), 400)
+                self.assertLessEqual(sum(e.get("panel") == 77 for e in events), 1)
+                self.assertTyped(self.type(session, "x" * 40), 0, 40)
+                self.assertTrue(self.send(session, "key", combo="cmd+space")["ok"])
+                self.assertTrue(self.type(session, "x" * 40)["ok"])
+                self.mac.set("panel", None)
+
+    def test_open_does_not_take_an_app_whose_keyboard_a_panel_holds(self):
+        session = self.fresh()
+        self.opens(0.1, stall=60)
+        self.mac.set("panel", 77)
+        job = self.send(session, "launch", app="App")
+        for _ in range(20):
+            self.mac.advance(0.1)
+            self.assertIn("pending", self.mac.raw({"op": "result", "job": job["pending"]}))
+        self.mac.set("panel", None)
+        self.assertTrue(self.finish(job)["ok"])
 
     def test_the_client_adds_the_count_to_its_own_stop(self):
         self.mac.set("lag", 0.1)
