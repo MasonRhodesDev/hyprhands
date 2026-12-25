@@ -709,7 +709,7 @@ class SlowAppTest(MacTest):
                 self.assertEqual(self.landed(True) + self.landed(False), "")
 
     def test_the_guards_hold_after_the_last_answer(self):
-        for guard, request in [(g, n) for g in ("secureAtRequest", "ownerAtRequest") for n in range(1, 13)]:
+        for guard, request in [(g, n) for g in ("secureAtRequest", "ownerAtRequest") for n in range(1, 11)]:
             with self.subTest(guard, request=request):
                 session = self.stalling_app(0, False)
                 self.mac.set(guard, request)
@@ -937,6 +937,41 @@ class FieldTest(MacTest):
         started = self.mac.clock()
         self.assertUnconfirmed(self.type(session, "xx\n" * 10), 30)
         self.assertLess(self.mac.clock() - started, 2 + 10 * 0.4)
+
+    def test_a_text_that_is_accepted_can_finish_even_after_the_whole_wait(self):
+        for text, lag in (("x\n" * 97, 0), ("x\n" * 97, 0.003), ("xxx\n" * 90, 0.003), ("x" * 3000, 0.005)):
+            for page in (600, 0):
+                with self.subTest(length=len(text), lag=lag, page=page):
+                    session = self.fresh()
+                    self.mac.set("lag", lag)
+                    self.mac.do("page", page, 0)
+                    started = self.mac.clock()
+                    reply = self.type(session, text)
+                    self.mac.set("lag", 0)
+                    self.assertLess(self.mac.clock() - started, 27.5)
+                    if page:
+                        self.assertUnconfirmed(reply, len(text))
+                    else:
+                        self.assertEqual(reply.get("typed"), len(text), reply)
+
+    def test_the_wait_is_shared_by_all_lines(self):
+        session = self.fresh()
+        self.mac.do("page", 1.5, 0)
+        job = self.send(session, "type", text="x\nx")
+        self.mac.advance(1.6)
+        self.mac.do("page", 600, 0)
+        started = self.mac.clock()
+        self.assertUnconfirmed(self.finish(job), 3)
+        self.assertLess(self.mac.clock() - started, 1.2)
+
+    def test_a_field_that_becomes_a_password_field_partway_gets_no_return(self):
+        session = self.fresh()
+        job = self.send(session, "type", text="x" * 100 + "\n" + self.TEXT)
+        self.mac.advance(0.15)
+        self.mac.do("subrole", "AXSecureTextField", None)
+        reply = self.finish(job)
+        self.assertRefused(reply)
+        self.assertIn("typed 100 of 141 characters", reply["error"])
 
     def test_an_unusual_element_that_takes_text_is_a_success(self):
         for role, settable in (("AXWebArea", "AXSelectedTextRange"), ("AXGroup", "AXSelectedTextRange"), ("AXTextArea", None)):

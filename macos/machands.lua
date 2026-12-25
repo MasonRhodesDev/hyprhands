@@ -32,6 +32,7 @@ local NO_ANSWER = "Messaging failed"
 local ANSWER_PROMPT = 0.01
 local ANSWER_LIMIT = 3
 local FIELD_LIMIT = 2
+local FIELD_SPARE = 1
 local BUSY_GAP = 0.25
 local OPEN_GAP = 0.05
 local OPEN_LIMIT = 20
@@ -828,14 +829,17 @@ local function textFieldIn(root)
 end
 
 local function awaitField(s, job)
-  local started, switched = now(), false
+  local deadline, switched = now() + job.fieldWait, false
   while true do
     holdTarget(s, job)
     local root = keyboardRoot()
     if not root then return false end
     local found, err = textFieldIn(root)
     if err == PASSWORD_FIELD then refusePasswordField() end
-    if found then return true end
+    if found then
+      job.fieldWait = math.max(0, deadline - now())
+      return true
+    end
     if err ~= NO_ANSWER then
       local switch, unread = root:attributeValue(TREE_SWITCH)
       if switch == nil and unread ~= NO_ANSWER then return false end
@@ -844,7 +848,7 @@ local function awaitField(s, job)
         switched = true
       end
     end
-    if now() - started > job.fieldWait then
+    if now() > deadline then
       job.fieldWait = 0
       return false
     end
@@ -852,12 +856,13 @@ local function awaitField(s, job)
   end
 end
 
-local function stillInField(job)
+local function stillInField(job, partway)
   local deadline = now() + ANSWER_LIMIT
   while true do
     local root = keyboardRoot()
     if not root then return false end
     local found, err = textFieldIn(root)
+    if partway and err == PASSWORD_FIELD then refusePasswordField() end
     if err ~= NO_ANSWER or now() > deadline then return found end
     rest(job, ANSWER_GAP)
   end
@@ -874,6 +879,9 @@ local function answeringFront(s, job)
   local subrole, unread = subroleOf(el)
   if subrole == PASSWORD_FIELD then refusePasswordField() end
   if unread then return nil end
+  local found, untold = takesText(el)
+  if untold == NO_ANSWER then return nil end
+  front.inField = found and front.holder == front.pid
   return front
 end
 
@@ -894,6 +902,7 @@ local function awaitFocus(s, job)
   pause(s, job, TYPE_PACE)
   if not target then setTarget(answered) end
   focusMoving = false
+  return answered.inField
 end
 
 local function plainError(err)
@@ -1144,22 +1153,22 @@ local function typeText(s, job, text)
   if targetUnknown then
     error("refused: the window for the text is not known (" .. targetUnknown .. "); click the window or open its app, then send the text")
   end
-  local confirmed, asked = true, false
+  local confirmed, inField = true, false
   for _, code in utf8.codes(text) do
     local ch = utf8.char(code)
     if focusMoving then
-      awaitFocus(s, job)
-      asked = false
+      inField = awaitFocus(s, job)
     else
       rest(job, TYPE_PACE)
     end
-    if not asked then
-      confirmed = awaitField(s, job) and confirmed
-      asked = true
+    if confirmed and not inField then
+      confirmed = awaitField(s, job)
+      inField = confirmed
       pause(s, job, TYPE_PACE)
     elseif confirmed and string.find(ch, "%c") then
-      confirmed = stillInField(job)
-      pause(s, job, TYPE_PACE)
+      local started = now()
+      confirmed = stillInField(job, true)
+      if now() - started > ANSWER_PROMPT then pause(s, job, TYPE_PACE) end
     end
     holdTarget(s, job)
     typeChar(s, ch)
@@ -1181,7 +1190,7 @@ function ops.type(req)
   if type(text) ~= "string" then error("text must be a string") end
   local length = utf8.len(text)
   if length == nil then error("text is not valid UTF-8") end
-  local job = { what = "typing", limit = TYPE_LIMIT, typed = 0, length = length, askAgain = 0, fieldWait = FIELD_LIMIT }
+  local job = { what = "typing", limit = TYPE_LIMIT, typed = 0, length = length, askAgain = 0 }
   local function counted(work)
     return function(...)
       local ok, result = pcall(work, ...)
@@ -1197,6 +1206,7 @@ function ops.type(req)
     if seconds > TYPE_SECONDS then
       error(string.format("text needs about %.0fs to type and the limit is %ds; send it in parts", seconds, TYPE_SECONDS))
     end
+    job.fieldWait = math.min(FIELD_LIMIT, TYPE_SECONDS - seconds + FIELD_SPARE)
     refuseInput(s)
     return startJob(counted(function()
       local ok, result = pcall(typeText, s, job, text)

@@ -220,7 +220,8 @@ stops. Every refusal and every stop says `typed N of M characters`, unless
 Hammerspoon itself reloads or quits in the middle of the text.
 
 `type` reports success only if the app names a focused element that takes text, at the start of the
-text, before and after each Return or tab in it, and at the end. Otherwise all of the text is still
+text, around each Return or tab in it, and at the end. A Return or tab that ends the text is not
+followed by a check. Otherwise all of the text is still
 sent, but `machands type` says `sent N characters, but could not confirm where they went` and ends with
 exit code 3. The MCP tool marks that answer as an error, and `serve` replies with `ok: false` and the
 count in `sent`. Look at the screen before you type again, because the text may be there already. Apps
@@ -228,7 +229,8 @@ that name no focused text field, for example some terminals and games, always ge
 
 An Electron app names its focused element only while its accessibility tree is on. If such an app names no
 text field, typing switches the tree on, as `tree` does, and waits up to 2 seconds per text for the
-field, which also covers a page that is still loading.
+field, which also covers a page that is still loading. For a text close to the length limit the wait is
+shorter, at least 1 second, so that the text can finish.
 
 What this does not catch:
 
@@ -253,6 +255,8 @@ What this does not catch:
   like one that is busy.
 - An app that answers before it has moved the focus, for example a page that opens a password field a
   second later.
+- Another text field that takes the focus between two Returns or tabs. The text is split over both, and
+  `type` reports success.
 - Two agents at once. There is one target, so the last `open` or click sets it for both.
 
 Typing stops when its session ends, when `machands` gives up on it, or about 3 seconds after the
