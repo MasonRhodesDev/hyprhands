@@ -111,7 +111,7 @@ local front = {}
 
 local function resetFront()
   front.queue, front.landed, front.busyUntil, front.asked, front.longestWait = {}, {}, 0, 0, 0
-  front.panelWaits = {}
+  front.panelWaits, front.switched = {}, 0
   front.pid, front.name, front.window, front.windows = 1, "Before", nil, 0
 end
 
@@ -134,12 +134,16 @@ local function movesFocus(event)
   return event.key == "return" or event.key == "tab" or event.text == "\t" or event.text == "\r"
 end
 
+local function pageReady()
+  return not mac.page or mac.clock >= mac.page.readyAt and mac.clock < (mac.page.goneAt or math.huge)
+end
+
 local function handleQueue()
   while #front.queue > 0 and mac.clock >= front.busyUntil do
     local event = table.remove(front.queue, 1)
-    front.landed[#front.landed + 1] = {
+    if pageReady() then front.landed[#front.landed + 1] = {
       key = event.key, text = event.text, secure = mac.secure, pid = front.pid, window = front.window.number,
-    }
+    } end
     if mac.handling and movesFocus(event) then
       front.busyUntil = mac.clock + mac.handling
       after(mac.handling, function()
@@ -259,13 +263,47 @@ function tapMethods:isEnabled() return self.enabled end
 local systemElement
 local elementMethods = {}
 elementMethods.__index = elementMethods
+local function landedText()
+  local count = 0
+  for _, event in ipairs(front.landed) do count = count + (event.text and 1 or 0) end
+  return count
+end
+
 function elementMethods:attributeValue(name)
   if self == systemElement then self.isPanel = mac.panel ~= nil end
   if (self.inApp or self.isPanel or name == "AXFocusedApplication") and not answer(self) then return nil, "Messaging failed" end
   if self.errors[name] then return nil, self.errors[name] end
+  if mac.page and self.process == nil and self.attributes.AXRole == "AXApplication" and not self.isPanel then
+    if name == "AXManualAccessibility" then
+      if mac.page.noSwitch then return nil, "Attribute is not supported by target" end
+      return false
+    end
+    if name == "AXFocusedUIElement" and not (pageReady() and mac.treeOnAt and mac.clock >= mac.treeOnAt) then return nil end
+  end
+  if mac.suggests and self.attributes.AXFocusedUIElement and name == "AXFocusedUIElement" and landedText() > 0 then
+    return newElement({ AXRole = "AXStaticText" })
+  end
+  if mac.suggests and self.inApp and name == "AXNumberOfCharacters" then
+    return mac.suggests == "lost" and 7 or 7 + landedText()
+  end
+  if name == "AXRole" and mac.page and mac.page.readRole ~= nil and self.attributes.AXRole == "AXApplication" and (mac.page.noSwitch or front.switched > 0) then
+    mac.treeOnAt = math.min(mac.treeOnAt or math.huge, mac.clock)
+  end
   return self.attributes[name]
 end
-function elementMethods:setAttributeValue(name, value) self.attributes[name] = value return self end
+function elementMethods:isAttributeSettable(name)
+  if (self.inApp or self.isPanel) and not answer(self) then return nil, "Messaging failed" end
+  return self.settable ~= nil and self.settable[name] == true
+end
+function elementMethods:setAttributeValue(name, value)
+  if name == "AXManualAccessibility" then
+    front.switched = front.switched + 1
+    if mac.page then mac.treeOnAt = mac.treeOnAt or mac.clock + (mac.page.treeDelay or 0) end
+    return self
+  end
+  self.attributes[name] = value
+  return self
+end
 function elementMethods:asHSWindow()
   local number = self.number
   return number and { id = function() return number end }
@@ -442,7 +480,7 @@ hs = {
     systemWideElement = function() return systemElement end,
     applicationElement = function(which)
       if not which.isPanel then return appElement end
-      local panel = newElement({ AXRole = "AXApplication" })
+      local panel = newElement({ AXRole = "AXApplication", AXFocusedUIElement = newElement({ AXRole = "AXTextField" }) })
       panel.isPanel = true
       return panel
     end,
@@ -497,7 +535,7 @@ function commands.advance(seconds) advance(seconds) end
 function commands.clock() return mac.clock end
 function commands.set(name, value) mac[name] = value end
 function commands.front()
-  return { landed = front.landed, asked = front.asked, longestWait = front.longestWait, panelWaits = front.panelWaits, pid = front.pid }
+  return { landed = front.landed, asked = front.asked, longestWait = front.longestWait, panelWaits = front.panelWaits, pid = front.pid, switched = front.switched }
 end
 function commands.reset_front() resetFront() showWindow() end
 function commands.new_window() showWindow() end
@@ -512,6 +550,15 @@ function commands.focused_element(present) appElement.attributes.AXFocusedUIElem
 function commands.tap_off() for _, tap in ipairs(taps) do tap:stop() end end
 function commands.unnamed_element(err)
   appElement.attributes.AXFocusedUIElement, appElement.errors.AXFocusedUIElement = nil, err
+end
+function commands.page(readyIn, treeDelay, goneIn)
+  mac.treeOnAt = nil
+  mac.page = readyIn and { readRole = treeDelay == 2.05 or nil, readyAt = mac.clock + readyIn, treeDelay = treeDelay, goneAt = goneIn and mac.clock + goneIn }
+end
+function commands.no_switch() mac.page.noSwitch, mac.page.readRole = true, true end
+function commands.role(role, settable, webId)
+  field.attributes.AXDOMIdentifier = webId
+  field.attributes.AXRole, field.settable = role, settable and { [settable] = true }
 end
 function commands.subrole(value, err)
   field.attributes.AXSubrole = value

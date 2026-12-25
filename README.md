@@ -219,6 +219,23 @@ and asks for the focused element until the app has answered twice. If that is a 
 stops. Every refusal and every stop says `typed N of M characters`, unless
 Hammerspoon itself reloads or quits in the middle of the text.
 
+`type` reports success only if the app names a focused element that takes text, at the start of the
+text, around each Return or tab in it, and at the end. A Return or tab that ends the text is not
+followed by a check. Otherwise all of the text is still
+sent, but `machands type` says `sent N characters, but could not confirm where they went` and ends with
+exit code 3. The MCP tool marks that answer as an error, and `serve` replies with `ok: false` and the
+count in `sent`. Look at the screen before you type again, because the text may be there already. An app
+that draws its own content, for example a game or a page with only a canvas, always gets this answer. So
+do a button, a list, a web field that is read-only, and a page with nothing focused. Terminal, kitty,
+Chromium and Electron apps name their text fields. If a list of suggestions takes the focus from the
+field, `type` succeeds if the field grew by at least the characters typed.
+
+Electron and Chromium name the focused element only while their accessibility tree is on. If the app names
+no text field, typing switches the tree on, as `tree` does, and it stays on, at least for the minute that
+was tested. In an Electron app typing then waits up to 2 seconds per text for the field, which also covers
+a page that is still loading. For a text close to the length limit that wait is shorter, at least 1 second,
+so that the text can finish. In any other app that names no element it waits up to 0.3 seconds.
+
 What this does not catch:
 
 - The last characters before the stop can reach whatever took the focus. Tests saw up to two in another
@@ -242,6 +259,9 @@ What this does not catch:
   like one that is busy.
 - An app that answers before it has moved the focus, for example a page that opens a password field a
   second later.
+- Another text field that takes the focus between two Returns or tabs. The text is split over both, and
+  `type` reports success.
+- A native text area that is read-only. It looks like a terminal, so `type` reports success.
 - Two agents at once. There is one target, so the last `open` or click sets it for both.
 
 Typing stops when its session ends, when `machands` gives up on it, or about 3 seconds after the
