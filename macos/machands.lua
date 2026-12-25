@@ -1153,15 +1153,22 @@ function ops.bring(req)
 end
 ops.focus = ops.bring
 
-local function windowCounter(s, job)
-  local canvas = hs.canvas.new({ x = 0, y = 0, w = 1, h = 1 }):show()
-  local ok, err = pcall(pause, s, job, COUNTER_SETTLE)
+local function newestOwnWindow()
   local newest = nil
-  for _, w in ipairs(ok and hs.window.list(true) or {}) do
+  for _, w in ipairs(hs.window.list(true)) do
     if w.kCGWindowOwnerPID == hs.processInfo.processID then newest = math.max(newest or 0, w.kCGWindowNumber) end
   end
-  canvas:delete()
-  if not ok then error(err, 0) end
+  return newest
+end
+
+local function windowCounter(s, job)
+  local canvas = hs.canvas.new({ x = 0, y = 0, w = 1, h = 1 }):show()
+  local newest = nil
+  job.timer = hs.timer.doAfter(COUNTER_SETTLE, function()
+    newest = newestOwnWindow()
+    canvas:delete()
+  end)
+  pause(s, job, COUNTER_SETTLE * 2)
   return newest or math.huge
 end
 
@@ -1170,7 +1177,7 @@ local function openedSince(counter, before)
     if not front.window then return false end
     if before and before.window and before.pid == front.pid and before.window ~= front.window then return true end
     local w = front.window:asHSWindow()
-    return w ~= nil and (w:id() or 0) > counter
+    return w and (w:id() or 0) > counter
   end
 end
 

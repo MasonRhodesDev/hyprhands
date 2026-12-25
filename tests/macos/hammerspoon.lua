@@ -406,6 +406,7 @@ hs = {
   keycodes = { map = keyMap },
   window = {
     list = function()
+      if not select(2, coroutine.running()) then return { false } end
       local out = {}
       for _, marker in pairs(markers) do out[#out + 1] = marker end
       return out
