@@ -204,17 +204,21 @@ if another window has the focus, also when the owner switched on purpose, and it
 target back. Open the app or click the window again to go on. If machands has not opened, clicked or
 pressed anything since it was loaded, the target is the window in front when the text starts.
 
-Before every character, typing checks all of the above and that the target's app is in front. It also
-asks that app for its focused window, less often if the app takes long to answer. An app that is busy
-does not answer, so the next character waits. If no answer comes within 3 seconds, typing stops. After
+Before every character, typing checks all of the above and that the target's app is in front. At every
+second character it also asks that app for its focused window, and less often if the app takes long to
+answer. An app that is busy does not answer, so the next character waits. If no answer comes within 3 seconds, typing stops. After
 a Return, a tab, a key, a click, or an opened app it first waits 0.2 seconds so that focus can move,
 and asks for the focused element until the app has answered twice. If that is a password field, typing
 stops. Every refusal and every stop says `typed N of M characters`.
 
 What this does not catch:
 
-- A character or two can still go to the window that takes the focus, before typing notices. It is
-  more when the app takes long to answer. N counts them too.
+- The last characters before the stop can reach whatever took the focus. Tests saw up to one in another
+  app and up to four in a second window of the same app. If the app takes long to answer (20 to 40 ms),
+  about 0.1 seconds of text can reach its second window. N counts these characters too, so look at the
+  field before you send the rest.
+- A password field that takes the focus by itself, without a Return, a tab or a click. Tests saw up to
+  two characters in it before secure input stopped the text.
 - After a click or a key, an app that comes to the front only after the old one has answered twice.
   The text goes to the old one until then. Use `open`, which waits for the right app.
 - An app that never reports a focused window. Only the app is checked there, not the window.
