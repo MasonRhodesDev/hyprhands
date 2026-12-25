@@ -111,7 +111,20 @@ local front = {}
 
 local function resetFront()
   front.queue, front.landed, front.busyUntil, front.asked, front.longestWait = {}, {}, 0, 0, 0
-  front.pid = 1
+  front.pid, front.name, front.window, front.windows = 1, "Before", nil, 0
+end
+
+local newElement
+
+local function showWindow()
+  front.windows = front.windows + 1
+  front.window = newElement({ AXRole = "AXWindow" })
+  front.window.number = front.windows
+end
+
+local function bringForward(name)
+  front.pid, front.name = front.pid + 1, name
+  showWindow()
 end
 
 resetFront()
@@ -123,7 +136,9 @@ end
 local function handleQueue()
   while #front.queue > 0 and mac.clock >= front.busyUntil do
     local event = table.remove(front.queue, 1)
-    front.landed[#front.landed + 1] = { key = event.key, text = event.text, secure = mac.secure }
+    front.landed[#front.landed + 1] = {
+      key = event.key, text = event.text, secure = mac.secure, pid = front.pid, window = front.window.number,
+    }
     if mac.handling and movesFocus(event) then
       front.busyUntil = mac.clock + mac.handling
       after(mac.handling, function()
@@ -139,6 +154,7 @@ local function answer(element)
   if front.asked == mac.secureAtRequest then mac.secure = true end
   if front.asked == mac.ownerAtRequest then dispatched[#dispatched + 1] = mac.newEvent("keyDown") end
   if mac.noAccessibility then return false end
+  if mac.answerTime then mac.clock = mac.clock + mac.answerTime end
   local wait = math.min(math.max(0, front.busyUntil - mac.clock), element.timeout or 0.25)
   front.longestWait = math.max(front.longestWait, wait)
   mac.clock = mac.clock + wait
@@ -208,7 +224,8 @@ function eventMethods:setUnicodeString(text) self.text, self.flags = text, {} re
 function eventMethods:post()
   posted[#posted + 1] = {
     kind = self.kind, key = self.key, text = self.text, at = mac.clock, secure = mac.secure,
-    flags = sorted(self.flags), tag = self.props.eventSourceUserData,
+    flags = sorted(self.flags), tag = self.props.eventSourceUserData, pid = front.pid, window = front.window.number, panel = mac.panel,
+    busy = mac.clock < front.busyUntil,
   }
   press(self)
   dispatched[#dispatched + 1] = self
@@ -235,24 +252,39 @@ function tapMethods:isEnabled() return self.enabled end
 local elementMethods = {}
 elementMethods.__index = elementMethods
 function elementMethods:attributeValue(name)
-  if self.inApp and not answer(self) then return nil, "Messaging failed" end
+  if (self.inApp or name == "AXFocusedApplication") and not answer(self) then return nil, "Messaging failed" end
   if self.errors[name] then return nil, self.errors[name] end
   return self.attributes[name]
 end
 function elementMethods:setAttributeValue(name, value) self.attributes[name] = value return self end
+function elementMethods:asHSWindow()
+  local number = self.number
+  return number and { id = function() return number end }
+end
+function elementMethods:pid() return self.process or front.pid end
 function elementMethods:actionNames() return { "AXPress" } end
 function elementMethods:performAction() return self end
 function elementMethods:setTimeout(seconds) self.timeout = seconds return self end
 
-local function newElement(attributes)
+function newElement(attributes)
   return setmetatable({ attributes = attributes, errors = {} }, elementMethods)
 end
 
 local field = newElement({ AXRole = "AXTextField", AXTitle = "Account", AXValue = "hunter2" })
 local appElement = newElement({ AXRole = "AXApplication", AXTitle = "App", AXChildren = { field } })
 local systemElement = newElement({ AXFocusedUIElement = field })
+setmetatable(systemElement.attributes, { __index = function(_, name)
+  if name ~= "AXFocusedApplication" then return nil end
+  local holder = newElement({})
+  holder.process = mac.panel
+  return holder
+end })
 appElement.attributes.AXFocusedUIElement = field
 appElement.inApp, field.inApp = true, true
+showWindow()
+setmetatable(appElement.attributes, { __index = function(_, name)
+  if name == "AXFocusedWindow" and not mac.windowless then return front.window end
+end })
 
 local screen = {}
 function screen:fullFrame() return { x = 0, y = 0, w = 1440, h = 900 } end
@@ -261,16 +293,27 @@ function screen:name() return "Screen" end
 function screen:id() return 1 end
 
 local app = {}
-function app:name() return "App" end
+function app:name() return front.name end
+function app:path() return "/Applications/" .. front.name .. ".app" end
 function app:bundleID() return "app.example" end
 function app:pid() return front.pid end
 function app:focusedWindow() return nil end
 function app:mainWindow() return nil end
 
+local markers = {}
+
 local function newCanvas(frame)
   local canvas = {}
+  if frame.w == 1 then
+    front.windows = front.windows + 1
+    local marker = {
+      kCGWindowOwnerPID = 4242, kCGWindowNumber = front.windows, kCGWindowBounds = { X = 0, Y = 0, Width = frame.w, Height = frame.h },
+    }
+    after(mac.helperAfter or 0.01, function() if not rawget(canvas, "gone") then markers[canvas] = marker end end)
+    function canvas:show() return self end
+  end
   if frame.w == 1440 then frames[canvas] = true end
-  function canvas:delete() frames[canvas] = nil end
+  function canvas:delete() frames[canvas], markers[canvas], canvas.gone = nil, nil, true end
   return setmetatable(canvas, {
     __index = function(_, name) if type(name) == "string" then return function() end end end,
   })
@@ -282,9 +325,27 @@ local function named(names)
   return out
 end
 
-local function openApp()
+local function openApp(finished)
+  after(mac.opens.exitsAfter or 0.05, function()
+    if mac.opens.fails then finished(1, "", mac.opens.fails .. "\n") else finished(0, "", "") end
+  end)
+  if mac.opens.fails or mac.opens.never then return end
+  if mac.opens.document then
+    if mac.opens.behind then
+      after(mac.opens.after / 2, function()
+        bringForward("App")
+        front.window.number = 0
+      end)
+    end
+    after(mac.opens.after, function()
+      if mac.opens.document == "tab" then return end
+      showWindow()
+      if mac.opens.document == "raised" then front.window.number = 0 end
+    end)
+    return
+  end
   after(mac.opens.after, function()
-    front.pid = front.pid + 1
+    bringForward("App")
     if mac.opens.answersEarly then
       after(mac.opens.stall, function() mac.secure = true end)
       return
@@ -297,16 +358,24 @@ local function openApp()
   end)
 end
 
+local namedWindow = newElement({ AXRole = "AXWindow" })
+
+local function showNamed()
+  front.window = namedWindow
+  namedWindow.number = 77
+end
+
 local keyMap = named("return tab escape delete space a b c h cmd alt ctrl shift fn")
 
 hs = {
   json = json,
-  processInfo = { version = "stub" },
+  processInfo = { version = "stub", processID = 4242 },
   accessibilityState = function() return true end,
   screenRecordingState = function() return true end,
   caffeinate = { sessionProperties = function() return { CGSSessionScreenIsLocked = mac.locked } end },
   fs = {
     mkdir = function() return true end,
+    pathToAbsolute = function(path) return path end,
     attributes = function(path)
       if mac.stopFile and string.sub(path, -5) == "/stop" then return { mode = "file" } end
     end,
@@ -335,13 +404,34 @@ hs = {
   mouse = { absolutePosition = function() return mac.pointer or { x = 700, y = 400 } end },
   screen = { mainScreen = function() return screen end, allScreens = function() return { screen } end },
   canvas = { windowLevels = { screenSaver = 1 }, new = newCanvas },
-  task = { new = function() return { start = openApp } end },
+  task = { new = function(_, finished) return { start = function() openApp(finished) end } end },
   keycodes = { map = keyMap },
-  window = { focusedWindow = function() return nil end },
-  application = { frontmostApplication = function() return app end },
+  window = {
+    list = function()
+      if not select(2, coroutine.running()) then return { false } end
+      local out = {}
+      for _, marker in pairs(markers) do out[#out + 1] = marker end
+      for _, size in ipairs(mac.olderOwnWindows or {}) do
+        out[#out + 1] = {
+          kCGWindowOwnerPID = 4242, kCGWindowNumber = 0, kCGWindowBounds = { X = 0, Y = 0, Width = size[1], Height = size[2] },
+        }
+      end
+      return out
+    end,
+    focusedWindow = function() return nil end,
+    get = function(id)
+      if id ~= 77 then return nil end
+      return { application = function() return app end, focus = function() after(mac.bringAfter or 0, showNamed) end }
+    end,
+  },
+  application = {
+    frontmostApplication = function() return app end,
+    applicationForPID = function() return { name = function() return "Panel" end } end,
+  },
   axuielement = {
     systemWideElement = function() return systemElement end,
     applicationElement = function() return appElement end,
+    windowElement = function() return namedWindow end,
   },
   eventtap = {
     isSecureInputEnabled = function() return mac.secure end,
@@ -382,6 +472,7 @@ function commands.load(path)
   for _, tap in ipairs(taps) do tap:stop() end
   timers, taps, frames, dispatched = {}, {}, {}, {}
   resetFront()
+  showWindow()
   Machands = dofile(path)
 end
 
@@ -389,14 +480,22 @@ function commands.call(body) return Machands.call(body) end
 function commands.advance(seconds) advance(seconds) end
 function commands.clock() return mac.clock end
 function commands.set(name, value) mac[name] = value end
-function commands.front() return front end
-function commands.reset_front() resetFront() end
+function commands.front()
+  return { landed = front.landed, asked = front.asked, longestWait = front.longestWait, pid = front.pid }
+end
+function commands.reset_front() resetFront() showWindow() end
+function commands.new_window() showWindow() end
+function commands.other_app(name) bringForward(name) end
+function commands.other_app_after(seconds, name) after(seconds, function() bringForward(name) end) end
 function commands.stall(seconds)
   front.busyUntil = mac.clock + seconds
   after(seconds + 0.01, handleQueue)
 end
 function commands.focused_element(present) appElement.attributes.AXFocusedUIElement = present and field or nil end
 function commands.tap_off() for _, tap in ipairs(taps) do tap:stop() end end
+function commands.unnamed_element(err)
+  appElement.attributes.AXFocusedUIElement, appElement.errors.AXFocusedUIElement = nil, err
+end
 function commands.subrole(value, err)
   field.attributes.AXSubrole = value
   field.errors.AXSubrole = err

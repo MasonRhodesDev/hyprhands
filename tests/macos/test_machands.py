@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -141,6 +142,20 @@ class MacTest(unittest.TestCase):
     def assertRefused(self, reply):
         self.assertFalse(reply["ok"], reply)
         self.assertIn("refused: ", reply["error"])
+
+
+STAND_IN_FOR_HS = """#!%s
+import json, re, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+request = json.loads(re.search(r"Machands\\.call\\(\\[(=*)\\[(.*)\\]\\1\\]\\)", sys.argv[-1], re.S).group(2))
+with open(%r, "a") as log:
+    log.write(request["op"] + " " + request.get("text", "") + "\\n")
+replies = {
+    "hello": {"session": "s", "monitor": {}}, "type": {"pending": "j"}, "result": {"pending": "j"},
+    "cancel": {"count": "typed 1 of 3 characters"},
+}
+print(json.dumps(dict({"ok": True}, **replies.get(request["op"], {}))))
+"""
 
 
 def frames(*requests):
@@ -694,10 +709,10 @@ class SlowAppTest(MacTest):
                 self.assertEqual(self.landed(True) + self.landed(False), "")
 
     def test_the_guards_hold_after_the_last_answer(self):
-        for guard in ("secureAtRequest", "ownerAtRequest"):
-            with self.subTest(guard):
+        for guard, request in [(g, n) for g in ("secureAtRequest", "ownerAtRequest") for n in range(1, 9)]:
+            with self.subTest(guard, request=request):
                 session = self.stalling_app(0, False)
-                self.mac.set(guard, 4)
+                self.mac.set(guard, request)
                 self.assertTrue(self.send(session, "key", combo="tab")["ok"])
                 self.assertRefused(self.type(session, self.SECRET))
                 self.assertEqual(self.landed(True) + self.landed(False), "")
@@ -715,7 +730,7 @@ class SlowAppTest(MacTest):
                         session("type", text=text)
                 count = len(self.mac.typed(since=before))
                 self.assertGreater(count, 0)
-                self.assertIn("after %d of %d characters" % (count, len(text)), str(stopped.exception))
+                self.assertIn("typed %d of %d characters" % (count, len(text)), str(stopped.exception))
                 self.mac.advance(60)
                 self.assertEqual(len(self.mac.typed(since=before)), count)
 
@@ -735,17 +750,18 @@ class SlowAppTest(MacTest):
         def without_accessibility(session):
             self.mac.set("noAccessibility", True)
 
-        for app in (dead, without_accessibility):
+        for app, typed in ((dead, 5), (without_accessibility, 0)):
             with self.subTest(app.__name__):
                 session = self.stalling_app(0, False)
                 app(session)
                 started = self.mac.clock()
                 reply = self.type(session, "user\n" + self.SECRET)
                 self.assertFalse(reply["ok"])
-                self.assertIn("after 5 of 45 characters", reply["error"])
+                self.assertIn("typed %d of 45 characters" % typed, reply["error"])
+                self.assertEqual(len(self.landed(False)) + self.landed(False).count("\n"), min(typed, 4))
                 self.assertLess(self.mac.clock() - started, 4)
                 again = self.type(session, self.SECRET)
-                self.assertIn("after 0 of 40 characters", again["error"])
+                self.assertIn("typed 0 of 40 characters", again["error"])
                 self.mac.advance(700)
                 self.assertNotIn("x", self.landed(False) + self.landed(True))
 
@@ -771,15 +787,514 @@ class SlowAppTest(MacTest):
         self.assertRefused(self.type(session, self.SECRET))
         self.assertNotIn("x", self.landed(False))
 
+    def test_an_app_that_cannot_name_its_focused_element_gets_no_text(self):
+        for error in ("Function or method not implemented", "Requested value does not exist", "Messaging failed"):
+            for op, args in (("key", {"combo": "tab"}), ("click", {"x": 10, "y": 10})):
+                with self.subTest(error=error, op=op):
+                    session = self.stalling_app(0, False)
+                    self.mac.do("unnamed_element", error)
+                    self.assertTrue(self.send(session, op, **args)["ok"])
+                    self.assertIn("typed 0 of 40", self.type(session, self.SECRET)["error"])
+                    self.assertIn("typed 5 of 45", self.type_after_a_plain_start(error)["error"])
+
+    def type_after_a_plain_start(self, error):
+        session = self.stalling_app(0, False)
+        self.mac.do("unnamed_element", error)
+        return self.type(session, "user\t" + self.SECRET)
+
     def test_an_app_that_answers_without_a_focused_element_gets_the_text(self):
         session = self.stalling_app(0, False)
         self.mac.do("focused_element", False)
         self.assertTrue(self.type(session, "user\n" + self.SECRET)["ok"])
 
-    def test_plain_text_never_asks_the_app(self):
+    def test_plain_text_waits_for_a_stalled_app_and_arrives_whole(self):
+        for stall, at in [(s, a) for s in (0.02, 0.5, 1, 2.8) for a in (0.5, 0.503)]:
+            with self.subTest(stall=stall, at=at):
+                session = self.stalling_app(0, False)
+                job = self.send(session, "type", text="x" * 400)
+                self.mac.advance(at)
+                before = len(self.mac.posted())
+                self.mac.do("stall", stall)
+                self.assertEqual(self.finish(job).get("typed"), 400)
+                self.assertEqual(self.landed(False), "x" * 400)
+                self.assertLessEqual(sum(e["busy"] for e in self.mac.posted()[before:] if e["kind"] == "keyDown"), 1)
+                self.assertLessEqual(self.front()["longestWait"], 0.05)
+
+    def test_a_key_blocks_hammerspoon_only_a_little_while_the_app_stalls(self):
         session = self.stalling_app(0, False)
-        self.assertTrue(self.type(session, "x" * 1000)["ok"])
-        self.assertEqual(self.front()["asked"], 0)
+        self.mac.do("stall", 60)
+        self.assertTrue(self.send(session, "key", combo="tab")["ok"])
+        self.mac.advance(10)
+        self.assertGreater(self.front()["asked"], 3)
+        self.assertLess(self.front()["asked"], 15)
+        self.assertLessEqual(self.front()["longestWait"], 0.05)
+
+    def test_plain_text_stops_with_a_count_when_the_app_stalls_for_good(self):
+        session = self.stalling_app(0, False)
+        job = self.send(session, "type", text="x" * 400)
+        self.mac.advance(0.5)
+        self.mac.do("stall", 6)
+        started = self.mac.clock()
+        reply = self.finish(job)
+        self.assertLess(self.mac.clock() - started, 4)
+        self.mac.advance(10)
+        count = len(self.landed(False))
+        self.assertGreater(count, 0)
+        self.assertIn("typed %d of 400 characters" % count, reply["error"])
+
+    def test_an_app_that_answers_slowly_still_gets_the_whole_text_in_time(self):
+        for answer in (0.005, 0.02, 0.04, 0.045):
+            with self.subTest(answer=answer):
+                session = self.stalling_app(0, False)
+                self.mac.set("lag", 0.005)
+                self.mac.set("answerTime", answer)
+                started = self.mac.clock()
+                self.assertEqual(self.type(session, "x" * 1500).get("typed"), 1500)
+                self.assertLess(self.mac.clock() - started, 24)
+                self.mac.set("answerTime", None)
+                self.mac.set("lag", 0)
+
+
+class TargetTest(MacTest):
+    def received(self):
+        return sum(1 for e in self.mac.posted() if e["kind"] == "keyDown" and e.get("text"))
+
+    def pid(self):
+        return self.mac.do("front")["pid"]
+
+    def opens(self, after, **more):
+        self.mac.set("opens", dict({"after": after, "stall": 0, "answersEarly": True}, **more))
+
+    def open(self, session, op="launch", **args):
+        return self.finish(self.send(session, op, **dict({"app": "App"}, **args)))
+
+    def assertTyped(self, reply, typed, length):
+        self.assertFalse(reply["ok"], reply)
+        self.assertRegex(reply["error"], "; typed %d of %d characters$" % (typed, length))
+
+    def fresh(self):
+        self.mac.reload()
+        for flag in ("secure", "stopFile", "locked", "windowless"):
+            self.mac.set(flag, False)
+        self.mac.advance(6)
+        return self.hello()
+
+    def test_open_returns_once_the_app_is_in_front_and_the_text_goes_there(self):
+        for op in ("launch", "spawn"):
+            for appears in (0.1, 0.5, 2, 15):
+                with self.subTest(op=op, appears=appears):
+                    session = self.fresh()
+                    self.opens(appears, stall=60)
+                    old = self.pid()
+                    self.assertTrue(self.open(session, op)["ok"])
+                    self.assertNotEqual(self.pid(), old)
+                    before = self.received()
+                    self.assertTrue(self.type(session, "x" * 40)["ok"])
+                    self.assertEqual(self.received() - before, 40)
+
+    def test_every_input_is_refused_while_an_app_is_being_opened(self):
+        session = self.hello()
+        self.opens(2, stall=60)
+        job = self.send(session, "launch", app="App")
+        self.mac.advance(0.3)
+        for op, args in INPUTS + [("launch", {"app": "App"}), ("bring", {"address": 77})]:
+            with self.subTest(op):
+                self.assertRefused(self.send(session, op, **args))
+        self.assertEqual(self.mac.posted(), [])
+        self.assertTrue(self.finish(job)["ok"])
+
+    def test_open_fails_with_a_reason_and_no_text_follows(self):
+        for how, reason in (
+            ({"never": True}, "within 20s, and Before is in front"), ({"fails": "Unable to find application named 'App'"}, "Unable to find"),
+        ):
+            with self.subTest(reason):
+                session = self.fresh()
+                self.opens(0.1, **how)
+                started, reply = self.mac.clock(), self.open(session)
+                self.assertFalse(reply["ok"])
+                self.assertIn(reason, reply["error"])
+                self.assertLess(self.mac.clock() - started, 22)
+                before = self.received()
+                again = self.type(self.hello(), "x" * 40)
+                self.assertRefused(again)
+                self.assertTyped(again, 0, 40)
+                self.assertEqual(self.received(), before)
+
+    def running_app(self, behind=False):
+        session = self.fresh()
+        if not behind:
+            self.mac.do("other_app", "App")
+        return session
+
+    def windows_since(self, before):
+        return [e["window"] for e in self.mac.posted()[before:] if e["kind"] == "keyDown"]
+
+    def test_a_document_in_a_running_app_gets_the_text_in_its_new_window(self):
+        for behind in (False, True):
+            for appears in (0.02, 0.1, 0.2, 0.3, 0.4, 0.6, 0.7, 0.9, 1.2, 1.9):
+                for waits in (0, 1):
+                    with self.subTest(behind=behind, appears=appears, waits=waits):
+                        session = self.running_app(behind)
+                        self.opens(appears, document="window", behind=behind)
+                        reply = self.open(session, url="/tmp/b.txt")
+                        self.assertTrue(reply["ok"], reply)
+                        self.assertNotIn("note", reply)
+                        self.mac.advance(waits)
+                        before = len(self.mac.posted())
+                        self.assertTrue(self.type(session, "x" * 40)["ok"])
+                        windows = self.windows_since(before)
+                        self.assertEqual(len(windows), 40)
+                        self.assertEqual(len(set(windows)), 1)
+                        self.assertGreater(windows[0], 1)
+
+    def test_a_document_without_a_new_window_leaves_the_text_out_until_the_agent_clicks(self):
+        for behind, document, appears in (
+            (False, "tab", 0.1), (True, "tab", 0.1), (False, "window", 2.6), (True, "window", 5), (False, "window", 6),
+        ):
+            for waits in (0, 1, 8):
+                with self.subTest(behind=behind, document=document, appears=appears, waits=waits):
+                    session = self.running_app(behind)
+                    self.opens(appears, document=document, behind=behind)
+                    started = self.mac.clock()
+                    reply = self.open(session, url="http://localhost/")
+                    self.assertIn("App showed no new window within 2s", reply["note"])
+                    self.assertLess(self.mac.clock() - started, 5)
+                    self.mac.advance(waits)
+                    before = len(self.mac.posted())
+                    refused = self.type(session, "x" * 40)
+                    self.assertRefused(refused)
+                    self.assertTyped(refused, 0, 40)
+                    self.assertEqual(self.windows_since(before), [])
+                    self.assertTrue(self.send(session, "click", x=10, y=10)["ok"])
+                    self.mac.advance(7)
+                    self.assertTrue(self.type(session, "x" * 40)["ok"] or appears > waits + 2)
+
+    def test_an_older_window_of_hammerspoon_never_stands_in_for_a_late_helper(self):
+        for helper, document, noted in (
+            (0.3, "tab", True), (1.5, "tab", True), (60, "tab", True), (0.3, "window", False), (1.5, "window", False),
+        ):
+            for behind in (False, True):
+                with self.subTest(helper=helper, document=document, behind=behind):
+                    session = self.running_app(behind)
+                    self.mac.set("olderOwnWindows", [[1440, 900], [44, 44], [1, 900]])
+                    self.mac.set("helperAfter", helper)
+                    self.opens(0.3, document=document, behind=behind)
+                    started = self.mac.clock()
+                    reply = self.open(session, url="/tmp/b.txt")
+                    self.assertTrue(reply["ok"], reply)
+                    self.assertEqual("note" in reply, noted, reply)
+                    self.assertLess(self.mac.clock() - started, 5)
+                    before = len(self.mac.posted())
+                    text = self.type(session, "x" * 40)
+                    self.assertEqual(text["ok"], not noted, text)
+                    self.assertEqual(len(self.windows_since(before)), 0 if noted else 40)
+                    self.assertNotIn(1, self.windows_since(before))
+
+    def test_a_document_that_was_open_in_another_window_gets_the_text(self):
+        session = self.running_app()
+        self.opens(0.3, document="raised")
+        self.assertNotIn("note", self.open(session, url="/tmp/b.txt"))
+        before = len(self.mac.posted())
+        self.assertTrue(self.type(session, "x" * 40)["ok"])
+        self.assertEqual(self.windows_since(before), [0] * 40)
+
+    def test_a_running_app_without_a_document_is_ready_at_once(self):
+        session = self.running_app()
+        self.opens(0.1, document="tab")
+        started = self.mac.clock()
+        self.assertNotIn("note", self.open(session))
+        self.assertLess(self.mac.clock() - started, 0.5)
+        self.assertTrue(self.type(session, "x" * 40)["ok"])
+
+    def test_a_new_app_with_a_document_is_ready_with_its_first_window(self):
+        session = self.fresh()
+        self.opens(0.5, stall=60)
+        self.assertNotIn("note", self.open(session, url="/tmp/b.txt"))
+        self.assertTrue(self.type(session, "x" * 40)["ok"])
+
+    def test_open_waits_for_the_open_command_to_succeed(self):
+        for args in ({}, {"url": "/tmp/none.txt"}):
+            with self.subTest(args):
+                session = self.running_app()
+                self.opens(0, fails="The file does not exist.", exitsAfter=1)
+                reply = self.open(session, **args)
+                self.assertFalse(reply["ok"], reply)
+                self.assertIn("does not exist", reply["error"])
+
+    def test_open_ends_with_its_client_and_with_the_owner(self):
+        for trip in (lambda s: self.send(s, "bye"), lambda s: self.mac.do("owner", "keyDown"), lambda s: None):
+            session = self.fresh()
+            self.opens(8, stall=60)
+            job = self.send(session, "launch", app="App")
+            self.mac.advance(0.2)
+            trip(session)
+            self.mac.advance(6)
+            self.assertFalse(self.finish(job)["ok"])
+            before = self.received()
+            self.assertTyped(self.type(self.hello(), "x" * 40), 0, 40)
+            self.assertEqual(self.received(), before)
+
+    def test_the_target_outlives_the_session_and_a_stale_one_is_refused(self):
+        self.opens(0.1, stall=60)
+        self.assertTrue(self.open(self.hello())["ok"])
+        self.assertTrue(self.type(self.hello(), "x" * 5)["ok"])
+        for switch in (lambda: self.mac.do("other_app", "Other"), lambda: self.mac.do("new_window")):
+            self.assertTrue(self.open(self.hello())["ok"])
+            switch()
+            self.mac.do("owner", "leftMouseDown", 300, 300)
+            self.mac.advance(6)
+            before, front = self.received(), self.pid()
+            for _ in range(2):
+                reply = self.type(self.hello(), "x" * 40)
+                self.assertRefused(reply)
+                self.assertTyped(reply, 0, 40)
+                self.assertNotIn("last characters", reply["error"])
+            self.assertEqual((self.received(), self.pid()), (before, front))
+
+    def test_the_text_stops_when_another_window_takes_the_focus(self):
+        for name, args, strays in (("other_app", ("Other",), 0), ("new_window", (), 1)):
+            for at in (0.3, 0.303, 0.7, 0.703, 1.5, 1.503):
+                with self.subTest(name, at=at):
+                    session = self.fresh()
+                    old, before = self.pid(), len(self.mac.posted())
+                    job = self.send(session, "type", text="x" * 600)
+                    self.mac.advance(at)
+                    self.mac.do(name, *args)
+                    window = self.mac.posted()[-1]["window"]
+                    reply = self.finish(job)
+                    events = [e for e in self.mac.posted()[before:] if e["kind"] == "keyDown"]
+                    self.assertRefused(reply)
+                    self.assertGreater(len(events), 0)
+                    self.assertTyped(reply, len(events), 600)
+                    self.assertIn("may have got the last characters", reply["error"])
+                    self.assertLessEqual(sum((e["pid"], e["window"]) != (old, window) for e in events), strays)
+
+    def test_every_refusal_says_how_much_was_typed(self):
+        trips = {
+            "stop file": lambda s: self.mac.set("stopFile", True),
+            "secure input": lambda s: self.mac.set("secure", True),
+            "the owner pressed a key": lambda s: self.mac.do("owner", "keyDown"),
+            "the screen is locked": lambda s: self.mac.set("locked", True),
+            "takeover watch": lambda s: self.mac.do("tap_off"),
+            "its session ended": lambda s: self.send(s, "bye"),
+            "its client gave up": None,
+        }
+        for reason, trip in trips.items():
+            for at in (0, 0.4):
+                with self.subTest(reason, at=at):
+                    session = self.fresh()
+                    before = self.received()
+                    job = self.send(session, "type", text="x" * 400)
+                    self.mac.advance(at)
+                    if trip:
+                        trip(session)
+                        reply = self.finish(job)
+                        self.assertIn(reason, reply["error"])
+                    else:
+                        reply = {"ok": False, "error": "; " + self.mac.raw({"op": "cancel", "job": job["pending"]})["count"]}
+                    self.assertTyped(reply, self.received() - before, 400)
+                    self.assertEqual(self.received() == before, at == 0)
+
+    def test_a_refusal_before_the_first_character_says_zero(self):
+        self.assertTyped(self.type("gone", "abc"), 0, 3)
+        self.assertTyped(self.type(self.hello(), "x" * 8000), 0, 8000)
+        self.mac.set("stopFile", True)
+        self.assertTyped(self.type(self.hello(), "abc"), 0, 3)
+
+    def test_the_agents_own_input_moves_the_target(self):
+        for op, args in (("key", {"combo": "cmd+tab"}), ("click", {"x": 10, "y": 10})):
+            for waits in (0, 3):
+                with self.subTest(op, waits=waits):
+                    session = self.fresh()
+                    self.assertTrue(self.type(session, "abc")["ok"])
+                    self.assertTrue(self.send(session, op, **args)["ok"])
+                    self.mac.do("other_app_after", 0.05, "Other")
+                    self.mac.advance(waits)
+                    before = len(self.mac.posted())
+                    self.assertTrue(self.type(session, "x" * 40)["ok"])
+                    pids = [e["pid"] for e in self.mac.posted()[before:] if e["kind"] == "keyDown"]
+                    self.assertEqual(pids, [self.pid()] * 40)
+
+    def test_a_window_that_came_after_the_agents_input_settled_is_refused(self):
+        session = self.fresh()
+        self.assertTrue(self.send(session, "key", combo="tab")["ok"])
+        self.mac.advance(1)
+        self.mac.do("other_app", "Other")
+        self.assertTyped(self.type(session, "x" * 40), 0, 40)
+
+    def test_an_owner_event_before_the_input_settled_leaves_no_target(self):
+        session = self.fresh()
+        self.assertTrue(self.send(session, "key", combo="tab")["ok"])
+        self.mac.advance(0.1)
+        self.mac.do("owner", "keyDown")
+        self.mac.advance(6)
+        self.assertTyped(self.type(self.hello(), "x" * 40), 0, 40)
+        self.assertTrue(self.send(self.hello(), "click", x=10, y=10)["ok"])
+        self.assertTrue(self.type(self.hello(), "x" * 40)["ok"])
+
+    def test_two_answers_from_two_windows_are_not_enough(self):
+        for step in range(8):
+            with self.subTest(step):
+                session = self.fresh()
+                self.assertTrue(self.send(session, "key", combo="cmd+tab")["ok"])
+                self.mac.do("other_app_after", 0.2 + step * 0.005, "Other")
+                before = len(self.mac.posted())
+                self.type(session, "x" * 40)
+                pids = {e["pid"] for e in self.mac.posted()[before:]}
+                self.assertLessEqual(len(pids), 1)
+
+    def test_bring_waits_for_its_window(self):
+        for delay in (0, 1, 5):
+            with self.subTest(delay):
+                session = self.fresh()
+                self.mac.set("bringAfter", delay)
+                self.assertTrue(self.open(session, "bring", address=77)["ok"])
+                self.assertTrue(self.type(session, "x" * 40)["ok"])
+                self.assertEqual({e["window"] for e in self.mac.posted()[-80:]}, {77})
+
+    def test_an_app_without_windows_is_held_by_the_app_alone(self):
+        session = self.fresh()
+        self.mac.set("windowless", True)
+        self.opens(0.1, stall=60)
+        self.assertTrue(self.open(session)["ok"])
+        self.assertTrue(self.type(session, "x" * 40)["ok"])
+        job = self.send(session, "type", text="x" * 400)
+        self.mac.advance(0.4)
+        before = self.received()
+        self.mac.do("other_app", "Other")
+        self.assertRefused(self.finish(job))
+        self.assertEqual(self.received(), before)
+
+    def test_a_panel_that_takes_the_keyboard_without_its_app_in_front(self):
+        for at in (0.3, 0.303, 0.7, 0.703):
+            with self.subTest(at=at):
+                session = self.fresh()
+                before = len(self.mac.posted())
+                job = self.send(session, "type", text="x" * 400)
+                self.mac.advance(at)
+                self.mac.set("panel", 77)
+                reply = self.finish(job)
+                self.assertRefused(reply)
+                self.assertIn("Panel has the keyboard", reply["error"])
+                events = [e for e in self.mac.posted()[before:] if e["kind"] == "keyDown"]
+                self.assertTyped(reply, len(events), 400)
+                self.assertLessEqual(sum(e.get("panel") == 77 for e in events), 1)
+                self.assertTyped(self.type(session, "x" * 40), 0, 40)
+                self.assertTrue(self.send(session, "key", combo="cmd+space")["ok"])
+                self.assertTrue(self.type(session, "x" * 40)["ok"])
+                self.mac.set("panel", None)
+
+    def test_open_does_not_take_an_app_whose_keyboard_a_panel_holds(self):
+        session = self.fresh()
+        self.opens(0.1, stall=60)
+        self.mac.set("panel", 77)
+        job = self.send(session, "launch", app="App")
+        for _ in range(20):
+            self.mac.advance(0.1)
+            self.assertIn("pending", self.mac.raw({"op": "result", "job": job["pending"]}))
+        self.mac.set("panel", None)
+        self.assertTrue(self.finish(job)["ok"])
+
+    def test_bring_works_for_an_app_without_windows(self):
+        session = self.fresh()
+        self.mac.set("windowless", True)
+        self.assertTrue(self.open(session, "bring", address=77)["ok"])
+        self.assertTrue(self.type(session, "x" * 40)["ok"])
+
+    def test_a_text_cancelled_before_its_first_character_does_not_lose_the_target(self):
+        session = self.fresh()
+        self.assertTrue(self.send(session, "click", x=10, y=10)["ok"])
+        job = self.send(session, "type", text="x" * 40)
+        self.assertIn("typed 0 of 40", self.mac.raw({"op": "cancel", "job": job["pending"]})["count"])
+        self.mac.advance(5)
+        self.mac.do("other_app", "Other")
+        self.assertTyped(self.type(session, "x" * 20), 0, 20)
+
+    def test_an_app_that_comes_right_after_a_slow_answer_gets_nothing(self):
+        for step in range(40):
+            with self.subTest(step):
+                session = self.fresh()
+                self.mac.set("answerTime", 0.02)
+                old, before = self.pid(), len(self.mac.posted())
+                job = self.send(session, "type", text="x" * 200)
+                self.mac.do("other_app_after", 0.2 + step * 0.001, "Other")
+                reply = self.finish(job)
+                self.mac.set("answerTime", None)
+                self.assertRefused(reply)
+                self.assertEqual({e["pid"] for e in self.mac.posted()[before:]}, {old})
+
+    def test_ctrl_c_prints_the_count_and_ends_by_sigint(self):
+        read_end, write_end = os.pipe()
+        self.mac.at_time.append((self.mac.clock() + 1, lambda: os.kill(os.getpid(), signal.SIGINT)))
+        child = os.fork()
+        if child == 0:
+            try:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+                sys.stderr = os.fdopen(write_end, "w")
+                machands.main(["type", "x" * 1000])
+            finally:
+                os._exit(99)
+        self.mac.at_time.clear()
+        os.close(write_end)
+        with os.fdopen(read_end) as stderr:
+            printed = stderr.read()
+        _, status = os.waitpid(child, 0)
+        self.assertTrue(os.WIFSIGNALED(status), status)
+        self.assertEqual(os.WTERMSIG(status), signal.SIGINT)
+        received = self.received()
+        self.assertGreater(received, 0)
+        self.assertEqual(printed, "machands: interrupted; typed %d of 1000 characters\n" % received)
+        self.mac.advance(5)
+        self.assertEqual(self.received(), received)
+
+    def test_ctrl_c_ends_a_bash_loop_before_its_second_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log, stand_in = Path(folder, "log"), Path(folder, "hs")
+            log.touch()
+            stand_in.write_text(STAND_IN_FOR_HS % (sys.executable, str(log)))
+            stand_in.chmod(0o755)
+            env = dict(os.environ, MACHANDS_HS=str(stand_in), PYTHONDONTWRITEBYTECODE="1")
+            loop = 'for text in one two three; do "%s" "%s" type $text; done' % (sys.executable, MACOS / "machands")
+            child, terminal = pty.fork()
+            if child == 0:
+                try:
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    os.execvpe("bash", ["bash", "-c", loop], env)
+                finally:
+                    os._exit(99)
+            self.addCleanup(os.close, terminal)
+            deadline = time.monotonic() + 20
+            while "result" not in log.read_text() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.write(terminal, b"\x03")
+            printed = b""
+            while time.monotonic() < deadline and "type two" not in log.read_text():
+                if not select.select([terminal], [], [], 0.05)[0]:
+                    continue
+                try:
+                    chunk = os.read(terminal, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                printed += chunk
+            else:
+                os.killpg(child, signal.SIGKILL)
+            _, status = os.waitpid(child, 0)
+            requests = log.read_text().split("\n")
+        self.assertEqual([r for r in requests if r.startswith("type")], ["type one"])
+        self.assertIn("cancel ", requests)
+        self.assertIn(b"machands: interrupted; typed 1 of 3 characters", printed)
+        self.assertTrue(os.WIFSIGNALED(status), status)
+        self.assertEqual(os.WTERMSIG(status), signal.SIGINT)
+
+    def test_the_client_adds_the_count_to_its_own_stop(self):
+        self.mac.set("lag", 0.1)
+        with mock.patch.object(machands, "JOB_TIMEOUT", 5):
+            with machands.Session("cli") as session:
+                with self.assertRaises(machands.HandsError) as stopped:
+                    session("type", text="x" * 1000)
+        self.assertIn("did not finish in time; typed %d of 1000 characters" % self.received(), str(stopped.exception))
 
 
 class LatchTest(MacTest):

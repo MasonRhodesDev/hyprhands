@@ -6,7 +6,9 @@ Accessibility grants. Coordinates are logical points of the driven screen, origi
   machands shot [--out F] [--native]   capture the screen to a file and print its path
   machands click X Y [--right] [--double]
   machands move X Y
-  machands type TEXT
+  machands type TEXT                   into the window that open, click, key or press put in front;
+                                       refused if another has the focus: click the window or open
+                                       its app again, then send the text
   machands key COMBO                   e.g. cmd+space, return, cmd+shift+t
   machands scroll NOTCHES [--at X Y]   positive scrolls down
   machands tree [--all] [--json]       labelled controls of the front app, with ids
@@ -14,7 +16,9 @@ Accessibility grants. Coordinates are logical points of the driven screen, origi
   machands focused                     the focused text field
   machands state                       front window, cursor, takeover
   machands windows                     on-screen windows, front first
-  machands open APP [URL]
+  machands open APP [URL]              returns once a window of APP is in front; if URL brings no new
+                                       window (a new tab, for example) it says so, and type is
+                                       refused until you click where the text should go
   machands stop | resume               refuse all input until resume
   machands serve [--monitor NAME]      hyprhands framed protocol on stdio, for jev over ssh
   machands mcp                         an MCP server on stdio
@@ -113,16 +117,33 @@ def finish_job(op, job, listeners):
                 raise HandsError("the " + op + " job did not finish in time")
             if terminal_closed.is_set() or any(hung_up(stream) for stream in listeners if stream):
                 raise HandsError("the client went away during " + op)
-    finally:
+    except HandsError as stopped:
+        count = pending and cancel_job(job)
+        if count:
+            raise HandsError("%s; %s" % (stopped, count))
+        raise
+    except KeyboardInterrupt:
+        count = pending and cancel_job(job)
+        raise KeyboardInterrupt("interrupted; " + count if count else "interrupted")
+    except BaseException:
         if pending:
             cancel_job(job)
+        raise
+
+
+def die_of_sigint(message):
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    try:
+        print(message, file=sys.stderr, flush=True)
+    finally:
+        os.kill(os.getpid(), signal.SIGINT)
 
 
 def cancel_job(job):
     try:
-        raw_call({"op": "cancel", "job": job})
+        return raw_call({"op": "cancel", "job": job}).get("count")
     except HandsError:
-        pass
+        return None
 
 
 def call(req, listeners=()):
@@ -324,7 +345,7 @@ TOOLS = [
     },
     {
         "name": "type_text",
-        "description": "Type text into the focused control. Refused while macOS secure input is on (a password field).",
+        "description": "Type text into the window that open_app or your last click, key or press put in front. Refused when another window has the focus, and while macOS secure input is on (a password field). If it says that the text is for another window, click the window or call open_app again, then send the text. An error says how many characters were typed; the last ones may be in the other window, so look at the screen before you send the rest.",
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
     },
     {
@@ -358,7 +379,7 @@ TOOLS = [
     },
     {
         "name": "open_app",
-        "description": "Open or bring forward an app by name (System Settings, Chromium, Finder), optionally with a URL or a file path.",
+        "description": "Open or bring forward an app by name (System Settings, Chromium, Finder), optionally with a URL or a file path. Returns once its window is in front, or fails after 20 seconds. type_text then types only into that window. With a URL or file it waits up to 2 seconds for a new window. If none comes, for example because it opened as a new tab, the reply says so and type_text is refused until you have looked at the screen and clicked where the text should go. An app that shows a splash or start window first can still be taken for ready too early, so check the window in the reply.",
         "inputSchema": {"type": "object", "properties": {"app": {"type": "string"}, "url": {"type": "string"}}, "required": ["app"]},
     },
 ]
@@ -395,9 +416,8 @@ def run_tool(name, args):
         if name == "state":
             return [{"type": "text", "text": describe_state(s("state"))}]
         if name == "open_app":
-            s("launch", app=args["app"], url=args.get("url"))
-            time.sleep(0.8)
-            return [{"type": "text", "text": describe_state(s("state"))}]
+            note = s("launch", app=args["app"], url=args.get("url")).get("note")
+            return [{"type": "text", "text": "\n".join(([note] if note else []) + [describe_state(s("state"))])}]
     raise HandsError("no tool " + name)
 
 
@@ -536,9 +556,13 @@ def main(argv=None):
                 for w in s("windows")["windows"]:
                     print("%s %s %s %s" % (w["address"], w["class"], json.dumps(w["title"]), w["frame"]))
             elif a.cmd == "open":
-                s("launch", app=a.app, url=a.url)
+                note = s("launch", app=a.app, url=a.url).get("note")
+                if note:
+                    print(note)
     except HandsError as e:
         sys.exit("machands: %s" % e)
+    except KeyboardInterrupt as e:
+        die_of_sigint("machands: %s" % (e or "interrupted"))
 
 
 if __name__ == "__main__":

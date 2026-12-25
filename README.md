@@ -164,6 +164,8 @@ Then:
 
 ```
 machands shot | click X Y | type TEXT | key cmd+space | scroll N | tree | press ID | state
+machands open APP [URL]           returns once a window of APP is in front, and says so if URL
+                                  brought no new window
 machands serve                    the hyprhands framed protocol on stdio, for jev over ssh
 machands mcp                      an MCP server on stdio (screenshot, click, type_text, key,
                                   scroll, tree, press, state, open_app)
@@ -172,7 +174,8 @@ machands stop | resume            refuse all input until resume
 
 `serve` uses the same framing and most of the same request names as `hyprhands serve`, but not every
 request matches. `launch` and `spawn` take an `app` name with an optional `url` and `args` instead
-of an `argv`, and neither waits for a window. `tree` replies with a list of `nodes` instead of XML.
+of an `argv`. They and `bring` reply once the window is in front, or with an error after 20 seconds.
+`tree` replies with a list of `nodes` instead of XML.
 `screenshot` replies with JPEG or PNG and ignores `region`. There is no `config` or `action`.
 
 Coordinates are logical points of the driven screen. The tree comes back as a flat list of AX
@@ -193,14 +196,53 @@ secure input is on, and while another text is still being typed. machands does n
 a field that macOS marks as a password field, or one whose mark it cannot read, so a password or
 Touch ID prompt is always the owner's.
 
-Typing checks all of this before every character. After a Return, a tab, a key, a click, or an
-opened app it waits 0.2 seconds so that focus can move, and then asks the app in front for its
-focused element. An app that is still busy does not answer, so the next character waits until the
-app has answered twice. If the focused element is a password field, or the app does not answer
-within 3 seconds, typing stops. The error for a missing answer says how many characters were
-typed. An app that answers before it has moved the focus is not caught, for example a page that
-opens a password field a second later. Nor is an app that comes to the front only after the old
-one has answered twice, so after `open`, check that the app is in front before you type.
+Text goes only to its target window. `open` returns once a window of the app is in front and has the
+focus, and that window becomes the target. If that takes more than 20 seconds, if the owner uses the
+Mac meanwhile, or if the app starts on a password field, `open` fails and the next text is refused.
+With a URL or a file, `open` waits up to 2 seconds for a window that was not in front before. If none
+comes, the page may be in a new tab, in the old window, or still loading. `open` then succeeds with a
+note, and text is refused until you look at the screen and click where it should go. All other input is refused while an app is
+being opened. After a click, a key, a press or a focus change by machands, the target is the window
+that is in front once the app has answered. `type` has no option for the target. It refuses the text
+if another window has the focus, also when the owner switched on purpose, and it never brings the
+target back. Click the window or `open` its app again, then send the text. The first text after machands was
+loaded goes to the window in front, if machands has not opened, clicked or pressed anything before,
+and that window is the target from then on.
+
+Before every character, typing checks all of the above and that the target's app is in front. At every
+second character it also asks for that app's focused window and for the app that holds the keyboard,
+and less often if the app takes long to answer. The second question is for panels such as Spotlight,
+which take the keyboard while another app stays in front. An app that is busy does not answer, so typing waits. One character can already be on its way
+then. If no answer comes within 3 seconds, typing stops. After
+a Return, a tab, a key, a click, or an opened app it first waits 0.2 seconds so that focus can move,
+and asks for the focused element until the app has answered twice. If that is a password field, typing
+stops. Every refusal and every stop says `typed N of M characters`, unless
+Hammerspoon itself reloads or quits in the middle of the text.
+
+What this does not catch:
+
+- The last characters before the stop can reach whatever took the focus. Tests saw up to two in another
+  app or in a panel, and four in a second window of the same app. If the app takes long to answer (20 to 40 ms),
+  about 0.1 seconds of text can reach its second window. N counts these characters too, so look at the
+  field before you send the rest.
+- A password field that takes the focus by itself, without a Return, a tab or a click. Tests saw up to
+  three characters in it before secure input stopped the text.
+- A window that opens late, about 0.25 seconds or more after a key, a click or a press by machands. The
+  next text is refused, because the target is still the window that was in front before. Click the new
+  window, or `open` its app without a URL, which takes the app's window in front. A Return inside a text
+  that opens a new window stops the text there for the same reason.
+- An app that first shows a splash window, a start window or its old windows and then the right one. If
+  it was not running, `open` takes the first window. The text goes there until the other one comes.
+- A key that machands presses after the owner switched windows. Only text is held back, so the key goes
+  to the owner's window, and that window is the target from then on. Clicks do the same.
+- After a click or a key, an app that comes to the front only after the old one has answered twice.
+  The text goes to the old one until then. Use `open`, which waits for the right app.
+- An app that never reports a focused window. Only the app is checked there, not the window, and `open`
+  takes 3 seconds longer. An app without an accessibility server gets no text at all, because it looks
+  like one that is busy.
+- An app that answers before it has moved the focus, for example a page that opens a password field a
+  second later.
+- Two agents at once. There is one target, so the last `open` or click sets it for both.
 
 Typing stops when its session ends, when `machands` gives up on it, or about 3 seconds after the
 `machands` process dies. It also stops when the other end of stdout closes. A direct command such
@@ -209,8 +251,9 @@ happens when sshd notices that the connection is gone. Without a terminal it can
 when both stdout and stderr go to a file or `/dev/null`. `mcp` reads no message while a text is
 being typed, so a `notifications/cancelled` does not stop it. A text that needs more than about 24
 seconds (3000 characters, less with line breaks) is refused before the first character, so send it
-in parts. An accepted text can still take longer when the app is slow after its line breaks.
-Typing then stops after 28 seconds, and the error says how many characters were typed.
+in parts. An accepted text can still take longer when the app is slow after its line breaks
+or takes long to answer. Typing then stops after 28 seconds. In an app that takes 20 ms per answer that
+was after about 2300 characters, and with 40 ms after about 1800.
 
 The macOS tests run on any machine with Lua 5.4 and Python 3, against a stub of Hammerspoon. `LUA`
 names the interpreter if it is not `lua5.4`:
