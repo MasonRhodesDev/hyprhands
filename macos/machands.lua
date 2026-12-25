@@ -702,9 +702,10 @@ local function unanswered()
   error("the typing stopped: the app in front did not answer for " .. ANSWER_LIMIT .. "s, so the focus is unknown")
 end
 
-local function refuseOtherWindow(front)
+local function refuseOtherWindow(job, front)
   local where = front and front.name .. " is in front" or "no app is in front"
   if front and front.pid == target.pid then where = "another window of " .. front.name .. " has the focus" end
+  if job.typed > 0 then where = where .. " and may have got the last characters" end
   error("refused: the text is for a window of " .. target.name .. ", but " .. where
     .. "; open the app or click the window first")
 end
@@ -713,7 +714,7 @@ local function inTargetApp(s, job)
   local front = frontApp()
   if target and not (front and front.pid == target.pid) then
     refuseInput(s, job)
-    refuseOtherWindow(front)
+    refuseOtherWindow(job, front)
   end
   return front
 end
@@ -721,7 +722,7 @@ end
 local function inTargetWindow(s, job, front)
   if target and not sameWindow(front, target) then
     refuseInput(s, job)
-    refuseOtherWindow(front)
+    refuseOtherWindow(job, front)
   end
 end
 

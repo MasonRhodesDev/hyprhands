@@ -908,6 +908,7 @@ class TargetTest(MacTest):
                 reply = self.type(self.hello(), "x" * 40)
                 self.assertRefused(reply)
                 self.assertTyped(reply, 0, 40)
+                self.assertNotIn("last characters", reply["error"])
             self.assertEqual((self.received(), self.pid()), (before, front))
 
     def test_the_text_stops_when_another_window_takes_the_focus(self):
@@ -925,6 +926,7 @@ class TargetTest(MacTest):
                     self.assertRefused(reply)
                     self.assertGreater(len(events), 0)
                     self.assertTyped(reply, len(events), 600)
+                    self.assertIn("may have got the last characters", reply["error"])
                     self.assertLessEqual(sum((e["pid"], e["window"]) != (old, window) for e in events), strays)
 
     def test_every_refusal_says_how_much_was_typed(self):
