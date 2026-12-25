@@ -33,6 +33,8 @@ local ANSWER_PROMPT = 0.01
 local ANSWER_LIMIT = 3
 local FIELD_LIMIT = 2
 local FIELD_SPARE = 1
+local COUNT_LIMIT = 0.5
+local WAKE_LIMIT = 0.3
 local BUSY_GAP = 0.25
 local OPEN_GAP = 0.05
 local OPEN_LIMIT = 20
@@ -399,16 +401,25 @@ local function isPasswordField(el)
   return subrole == PASSWORD_FIELD
 end
 
+local function wakeTree(root)
+  root:attributeValue("AXRole")
+end
+
 local function switchTreeOn(root)
   pcall(root.setAttributeValue, root, TREE_SWITCH, true)
+  wakeTree(root)
 end
 
 local function takesText(el)
   local role, unread = el:attributeValue("AXRole")
-  if TEXT_ROLES[role] then return true end
-  if unread == NO_ANSWER then return false, unread end
-  local settable, untold = el:isAttributeSettable("AXSelectedTextRange")
-  return settable == true, untold
+  if not role and unread == NO_ANSWER then return false, unread end
+  if role == "AXPopUpButton" then return false end
+  local editable, untold = el:isAttributeSettable("AXSelectedText")
+  if editable or untold == NO_ANSWER then return editable == true, untold end
+  if not TEXT_ROLES[role] then return false end
+  if el:isAttributeSettable("AXValue") then return true end
+  local webId, unknown = el:attributeValue("AXDOMIdentifier")
+  return webId == nil and unknown ~= NO_ANSWER, unknown
 end
 
 local function squash(text)
@@ -825,30 +836,46 @@ local function textFieldIn(root)
   local subrole, unread = subroleOf(el)
   if subrole == PASSWORD_FIELD then return false, PASSWORD_FIELD end
   if unread then return false, unread end
-  return takesText(el)
+  local found, untold = takesText(el)
+  return found, untold, el
+end
+
+local function rememberField(job, el)
+  if job.field then return end
+  job.field = { el = el, count = el:attributeValue("AXNumberOfCharacters"), typed = job.typed }
+end
+
+local function fieldGrew(job)
+  local field = job.field
+  local count = field.count and field.el:attributeValue("AXNumberOfCharacters")
+  return count ~= nil and count - field.count >= job.typed - field.typed
 end
 
 local function awaitField(s, job)
-  local deadline, switched = now() + job.fieldWait, false
+  local started, limit, woken = now(), job.fieldWait, false
   while true do
     holdTarget(s, job)
     local root = keyboardRoot()
     if not root then return false end
-    local found, err = textFieldIn(root)
+    local found, err, el = textFieldIn(root)
     if err == PASSWORD_FIELD then refusePasswordField() end
     if found then
-      job.fieldWait = math.max(0, deadline - now())
+      rememberField(job, el)
+      job.fieldWait = math.max(0, job.fieldWait - (now() - started))
       return true
     end
     if err ~= NO_ANSWER then
       local switch, unread = root:attributeValue(TREE_SWITCH)
-      if switch == nil and unread ~= NO_ANSWER then return false end
-      if switch ~= nil and not switched then
-        switchTreeOn(root)
-        switched = true
+      if switch ~= nil then
+        if not woken then switchTreeOn(root) end
+        woken = true
+      elseif unread ~= NO_ANSWER then
+        if el then return false end
+        if not woken then wakeTree(root) end
+        woken, limit = true, math.min(limit, WAKE_LIMIT)
       end
     end
-    if now() > deadline then
+    if now() - started > limit then
       job.fieldWait = 0
       return false
     end
@@ -857,13 +884,14 @@ local function awaitField(s, job)
 end
 
 local function stillInField(job, partway)
-  local deadline = now() + ANSWER_LIMIT
+  local started = now()
   while true do
     local root = keyboardRoot()
     if not root then return false end
     local found, err = textFieldIn(root)
     if partway and err == PASSWORD_FIELD then refusePasswordField() end
-    if err ~= NO_ANSWER or now() > deadline then return found end
+    if found or err == PASSWORD_FIELD or fieldGrew(job) then return err ~= PASSWORD_FIELD end
+    if now() - started > (err == NO_ANSWER and ANSWER_LIMIT or job.field.count and COUNT_LIMIT or 0) then return false end
     rest(job, ANSWER_GAP)
   end
 end
@@ -881,7 +909,7 @@ local function answeringFront(s, job)
   if unread then return nil end
   local found, untold = takesText(el)
   if untold == NO_ANSWER then return nil end
-  front.inField = found and front.holder == front.pid
+  front.field = found and front.holder == front.pid and el or nil
   return front
 end
 
@@ -902,7 +930,8 @@ local function awaitFocus(s, job)
   pause(s, job, TYPE_PACE)
   if not target then setTarget(answered) end
   focusMoving = false
-  return answered.inField
+  if answered.field then rememberField(job, answered.field) end
+  return answered.field ~= nil
 end
 
 local function plainError(err)

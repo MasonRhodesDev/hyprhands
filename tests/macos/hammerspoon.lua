@@ -263,13 +263,31 @@ function tapMethods:isEnabled() return self.enabled end
 local systemElement
 local elementMethods = {}
 elementMethods.__index = elementMethods
+local function landedText()
+  local count = 0
+  for _, event in ipairs(front.landed) do count = count + (event.text and 1 or 0) end
+  return count
+end
+
 function elementMethods:attributeValue(name)
   if self == systemElement then self.isPanel = mac.panel ~= nil end
   if (self.inApp or self.isPanel or name == "AXFocusedApplication") and not answer(self) then return nil, "Messaging failed" end
   if self.errors[name] then return nil, self.errors[name] end
   if mac.page and self.process == nil and self.attributes.AXRole == "AXApplication" and not self.isPanel then
-    if name == "AXManualAccessibility" then return false end
+    if name == "AXManualAccessibility" then
+      if mac.page.noSwitch then return nil, "Attribute is not supported by target" end
+      return false
+    end
     if name == "AXFocusedUIElement" and not (pageReady() and mac.treeOnAt and mac.clock >= mac.treeOnAt) then return nil end
+  end
+  if mac.suggests and self.attributes.AXFocusedUIElement and name == "AXFocusedUIElement" and landedText() > 0 then
+    return newElement({ AXRole = "AXStaticText" })
+  end
+  if mac.suggests and self.inApp and name == "AXNumberOfCharacters" then
+    return mac.suggests == "lost" and 7 or 7 + landedText()
+  end
+  if name == "AXRole" and mac.page and mac.page.readRole ~= nil and self.attributes.AXRole == "AXApplication" and (mac.page.noSwitch or front.switched > 0) then
+    mac.treeOnAt = math.min(mac.treeOnAt or math.huge, mac.clock)
   end
   return self.attributes[name]
 end
@@ -535,9 +553,11 @@ function commands.unnamed_element(err)
 end
 function commands.page(readyIn, treeDelay, goneIn)
   mac.treeOnAt = nil
-  mac.page = readyIn and { readyAt = mac.clock + readyIn, treeDelay = treeDelay, goneAt = goneIn and mac.clock + goneIn }
+  mac.page = readyIn and { readRole = treeDelay == 2.05 or nil, readyAt = mac.clock + readyIn, treeDelay = treeDelay, goneAt = goneIn and mac.clock + goneIn }
 end
-function commands.role(role, settable)
+function commands.no_switch() mac.page.noSwitch, mac.page.readRole = true, true end
+function commands.role(role, settable, webId)
+  field.attributes.AXDOMIdentifier = webId
   field.attributes.AXRole, field.settable = role, settable and { [settable] = true }
 end
 function commands.subrole(value, err)

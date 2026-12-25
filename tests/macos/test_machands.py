@@ -870,7 +870,8 @@ class FieldTest(MacTest):
         self.mac.reload()
         self.mac.set("secure", False)
         self.mac.do("page", None)
-        self.mac.do("role", "AXTextField", None)
+        self.mac.do("role", "AXTextField", None, None)
+        self.mac.set("suggests", None)
         self.mac.do("subrole", None, None)
         self.mac.do("focused_element", True)
         self.mac.do("reset_front")
@@ -974,11 +975,54 @@ class FieldTest(MacTest):
         self.assertIn("typed 100 of 141 characters", reply["error"])
 
     def test_an_unusual_element_that_takes_text_is_a_success(self):
-        for role, settable in (("AXWebArea", "AXSelectedTextRange"), ("AXGroup", "AXSelectedTextRange"), ("AXTextArea", None)):
+        for role, settable, web_id in (
+            ("AXWebArea", "AXSelectedText", ""), ("AXGroup", "AXSelectedText", None), ("AXTextArea", None, None),
+            ("AXTextField", "AXValue", "name"),
+        ):
             with self.subTest(role=role):
                 session = self.fresh()
-                self.mac.do("role", role, settable)
+                self.mac.do("role", role, settable, web_id)
                 self.assertEqual(self.type(session, self.TEXT).get("typed"), 40)
+
+    def test_an_element_that_takes_no_text_is_no_success(self):
+        for role, settable, web_id in (
+            ("AXWebArea", None, ""), ("AXTextField", "AXSelectedTextRange", "readonly"), ("AXPopUpButton", "AXSelectedText", "list"),
+        ):
+            with self.subTest(role=role):
+                session = self.fresh()
+                self.mac.do("role", role, settable, web_id)
+                self.assertUnconfirmed(self.type(session, self.TEXT), 40)
+
+    def test_a_list_of_suggestions_that_takes_the_focus_is_a_success_only_if_the_field_grew(self):
+        for key in (None, "tab"):
+            for suggests in (True, "lost"):
+                with self.subTest(key=key, suggests=suggests):
+                    session = self.fresh()
+                    if key:
+                        self.assertTrue(self.send(session, "key", combo=key)["ok"])
+                    self.mac.set("suggests", suggests)
+                    reply = self.type(session, self.TEXT)
+                    self.mac.set("suggests", None)
+                    if suggests == "lost":
+                        self.assertUnconfirmed(reply, 40)
+                    else:
+                        self.assertEqual(reply.get("typed"), 40, reply)
+
+    def test_the_tree_comes_at_once_when_the_role_of_the_app_is_read(self):
+        session = self.fresh()
+        self.mac.do("page", 0, 2.05)
+        started = self.mac.clock()
+        self.assertEqual(self.type(session, self.TEXT).get("typed"), 40)
+        self.assertLess(self.mac.clock() - started, 0.5)
+
+    def test_a_browser_without_the_switch_names_its_field_once_the_role_is_read(self):
+        session = self.fresh()
+        self.mac.do("page", 0, 0)
+        self.mac.do("no_switch")
+        started = self.mac.clock()
+        self.assertEqual(self.type(session, self.TEXT).get("typed"), 40)
+        self.assertLess(self.mac.clock() - started, 0.5)
+        self.assertEqual(self.front()["switched"], 0)
 
     def test_the_tree_is_switched_on_only_where_the_field_is_not_named(self):
         session = self.fresh()
