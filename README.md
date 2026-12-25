@@ -251,8 +251,9 @@ happens when sshd notices that the connection is gone. Without a terminal it can
 when both stdout and stderr go to a file or `/dev/null`. `mcp` reads no message while a text is
 being typed, so a `notifications/cancelled` does not stop it. A text that needs more than about 24
 seconds (3000 characters, less with line breaks) is refused before the first character, so send it
-in parts. An accepted text can still take longer when the app is slow after its line breaks.
-Typing then stops after 28 seconds.
+in parts. An accepted text can still take longer when the app is slow after its line breaks
+or takes long to answer. Typing then stops after 28 seconds. In an app that takes 20 ms per answer that
+was after about 2300 characters, and with 40 ms after about 1800.
 
 The macOS tests run on any machine with Lua 5.4 and Python 3, against a stub of Hammerspoon. `LUA`
 names the interpreter if it is not `lua5.4`:
