@@ -688,7 +688,7 @@ end
 local function rest(job, delay)
   hs.coroutineApplicationYield(delay)
   if not stillDriven(job) then error("the " .. job.what .. " stopped: " .. job.ended) end
-  if now() - job.started > job.limit then
+  if job.limit and now() - job.started > job.limit then
     error("the " .. job.what .. " stopped: it took longer than " .. job.limit .. "s")
   end
 end
@@ -1077,7 +1077,12 @@ local function awaitFront(s, job, arrived)
   local seen, since = nil, nil
   while true do
     pause(s, job, OPEN_GAP)
-    local front = arrived(frontApp())
+    local current = frontApp()
+    if now() - job.started > OPEN_LIMIT then
+      error(string.format("%s did not come to the front with a window within %ds, and %s is in front",
+        job.awaits, OPEN_LIMIT, current and current.name or "no app"))
+    end
+    local front = arrived(current)
     if front and not askWindow(front) then front = nil end
     if not (front and seen and sameWindow(front, seen)) then
       seen, since = front, now()
@@ -1092,7 +1097,7 @@ local function awaitFront(s, job, arrived)
 end
 
 local function bringing(s, what, start)
-  local job = { what = "wait for " .. what, awaits = what, limit = OPEN_LIMIT, driver = s }
+  local job = { what = "wait for " .. what, awaits = what, driver = s }
   return startJob(function() return awaitFront(s, job, start(job)) end, job)
 end
 
@@ -1112,12 +1117,6 @@ function ops.bring(req)
 end
 ops.focus = ops.bring
 
-local function appNames(app)
-  local path = app:path() or ""
-  local info = hs.application.infoForBundlePath(path) or {}
-  return { app:name(), string.match(path, "([^/]+)/*$"), info.CFBundleName, info.CFBundleDisplayName, info.CFBundleExecutable }
-end
-
 local function bareName(name)
   return (string.gsub(string.gsub(string.lower(name), "/+$", ""), "%.app$", ""))
 end
@@ -1127,10 +1126,8 @@ local function isNamed(app, wanted)
     local path = hs.fs.pathToAbsolute(wanted)
     return path ~= nil and path == hs.fs.pathToAbsolute(app:path() or "")
   end
-  for _, name in pairs(appNames(app)) do
-    if bareName(name) == bareName(wanted) then return true end
-  end
-  return false
+  local file = string.match(app:path() or "", "([^/]+)/*$") or ""
+  return bareName(file) == bareName(wanted) or bareName(app:name() or "") == bareName(wanted)
 end
 
 function ops.launch(req)

@@ -377,7 +377,7 @@ hs = {
       return { application = function() return app end, focus = function() after(mac.bringAfter or 0, showNamed) end }
     end,
   },
-  application = { frontmostApplication = function() return app end, infoForBundlePath = function() return nil end },
+  application = { frontmostApplication = function() return app end },
   axuielement = {
     systemWideElement = function() return systemElement end,
     applicationElement = function() return appElement end,

@@ -866,7 +866,7 @@ class TargetTest(MacTest):
 
     def test_open_fails_with_a_reason_and_no_text_follows(self):
         for how, reason in (
-            ({"never": True}, "longer than 20s"), ({"fails": "Unable to find application named 'App'"}, "Unable to find"),
+            ({"never": True}, "within 20s, and Before is in front"), ({"fails": "Unable to find application named 'App'"}, "Unable to find"),
         ):
             with self.subTest(reason):
                 session = self.fresh()
