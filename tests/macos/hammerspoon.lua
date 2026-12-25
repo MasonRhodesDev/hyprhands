@@ -5,12 +5,13 @@ local mac = {
   lag = 0,
   secure = false,
   locked = false,
+  tapsBlind = false,
   stopFile = false,
   tapCanStart = true,
   focusDelay = nil,
 }
 
-local posted, timers, taps, frames, dispatched = {}, {}, {}, {}, {}
+local posted, timers, taps, frames, dispatched, down = {}, {}, {}, {}, {}, {}
 local timerCount = 0
 
 local json = {}
@@ -110,7 +111,7 @@ local function deliver()
   while #dispatched > 0 do
     local event = table.remove(dispatched, 1)
     for _, tap in ipairs(taps) do
-      if tap.enabled and tap.watches[event.kind] then tap.fn(event) end
+      if tap.enabled and not mac.tapsBlind and tap.watches[event.kind] then tap.fn(event) end
     end
   end
 end
@@ -134,16 +135,40 @@ local function advance(seconds)
   mac.clock = math.max(mac.clock, target)
 end
 
+local MODIFIERS = { cmd = true, alt = true, ctrl = true, shift = true, fn = true }
+
+local function set(list)
+  local out = {}
+  for _, name in ipairs(list or {}) do out[name] = true end
+  return out
+end
+
+local function sorted(names)
+  local out = {}
+  for name in pairs(names) do out[#out + 1] = name end
+  table.sort(out)
+  return out
+end
+
+local function press(event)
+  if event.kind == "flagsChanged" and not event.flags[event.key] then down[event.key] = nil end
+  for name in pairs(event.flags) do down[name] = true end
+end
+
 local eventMethods = {}
 eventMethods.__index = eventMethods
 function eventMethods:getProperty(name) return self.props[name] or 0 end
 function eventMethods:setProperty(name, value) self.props[name] = value return self end
 function eventMethods:getType() return self.kind end
-function eventMethods:setUnicodeString(text) self.text = text return self end
+function eventMethods:getFlags() return set(sorted(self.flags)) end
+function eventMethods:setFlags(flags) self.flags = set(sorted(flags)) return self end
+function eventMethods:setUnicodeString(text) self.text, self.flags = text, {} return self end
 function eventMethods:post()
   posted[#posted + 1] = {
     kind = self.kind, key = self.key, text = self.text, at = mac.clock, secure = mac.secure,
+    flags = sorted(self.flags), tag = self.props.eventSourceUserData,
   }
+  press(self)
   dispatched[#dispatched + 1] = self
   local movesFocus = self.key == "return" or self.key == "tab" or self.text == "\t" or self.text == "\r"
   if mac.focusDelay and self.kind == "keyDown" and movesFocus then
@@ -152,7 +177,7 @@ function eventMethods:post()
 end
 
 local function newEvent(kind, fields)
-  local event = setmetatable({ kind = kind, props = {} }, eventMethods)
+  local event = setmetatable({ kind = kind, props = {}, flags = {} }, eventMethods)
   for k, v in pairs(fields or {}) do event[k] = v end
   return event
 end
@@ -210,7 +235,7 @@ local function named(names)
   return out
 end
 
-local keyMap = named("return tab escape delete space a b c h")
+local keyMap = named("return tab escape delete space a b c h cmd alt ctrl shift fn")
 
 hs = {
   json = json,
@@ -257,6 +282,7 @@ hs = {
   },
   eventtap = {
     isSecureInputEnabled = function() return mac.secure end,
+    checkKeyboardModifiers = function() return set(sorted(down)) end,
     new = function(kinds, fn)
       local tap = setmetatable({ fn = fn, watches = {}, enabled = false }, tapMethods)
       for _, kind in ipairs(kinds) do tap.watches[kind] = true end
@@ -268,7 +294,11 @@ hs = {
         leftMouseDragged rightMouseDragged otherMouseDragged keyDown keyUp flagsChanged scrollWheel]]),
       properties = named("eventSourceUserData mouseEventClickState"),
       newMouseEvent = function(kind, point) return newEvent(kind, { point = point }) end,
-      newKeyEvent = function(_, key, down) return newEvent(down and "keyDown" or "keyUp", { key = key }) end,
+      newKeyEvent = function(mods, key, isDown)
+        if type(key) == "boolean" then mods, key, isDown = {}, mods, key end
+        local kind = MODIFIERS[key] and "flagsChanged" or isDown and "keyDown" or "keyUp"
+        return newEvent(kind, { key = key, flags = set(mods) })
+      end,
       newScrollEvent = function() return newEvent("scrollWheel") end,
     },
   },
@@ -301,16 +331,17 @@ function commands.subrole(value, err)
   field.errors.AXSubrole = err
 end
 
-function commands.owner(kind, x, y)
+function commands.owner(kind, x, y, mods)
   if x then mac.pointer = { x = x, y = y } end
-  dispatched[#dispatched + 1] = newEvent(kind)
+  if kind ~= "keyDown" then down = set(mods) end
+  dispatched[#dispatched + 1] = newEvent(kind, { flags = set(mods) })
   deliver()
 end
 
 function commands.look()
   local shown = 0
   for _ in pairs(frames) do shown = shown + 1 end
-  return { posted = posted, frames = shown, field = field.attributes.AXValue }
+  return { posted = posted, frames = shown, field = field.attributes.AXValue, down = sorted(down) }
 end
 
 for line in io.lines() do
