@@ -685,12 +685,16 @@ local function typedCount(job)
   return job.length and string.format("typed %d of %d characters", job.typed, job.length)
 end
 
-local function pause(s, job, delay)
+local function rest(job, delay)
   hs.coroutineApplicationYield(delay)
   if not stillDriven(job) then error("the " .. job.what .. " stopped: " .. job.ended) end
   if now() - job.started > job.limit then
     error("the " .. job.what .. " stopped: it took longer than " .. job.limit .. "s")
   end
+end
+
+local function pause(s, job, delay)
+  rest(job, delay)
   refuseInput(s, job)
 end
 
@@ -726,10 +730,15 @@ local function holdTarget(s, job)
   while true do
     local front = inTargetApp(s, job)
     local asked = now()
-    if target and asked < job.askAgain then return end
+    if target and (job.skipOnce or asked < job.askAgain) then
+      job.skipOnce = false
+      refuseInput(s, job)
+      return
+    end
     if front and askWindow(front) then
       local took = now() - asked
       job.askAgain = now() + took * ASK_SHARE
+      job.skipOnce = true
       inTargetWindow(s, job, front)
       if not target then setTarget(front) end
       if took < ANSWER_PROMPT then
@@ -1026,7 +1035,7 @@ local function typeText(s, job, text)
     error("refused: the window for the text is not known (" .. targetUnknown .. "); open the app or click the window first")
   end
   for _, code in utf8.codes(text) do
-    if focusMoving then awaitFocus(s, job) else pause(s, job, TYPE_PACE) end
+    if focusMoving then awaitFocus(s, job) else rest(job, TYPE_PACE) end
     holdTarget(s, job)
     typeChar(s, utf8.char(code))
     job.typed = job.typed + 1
