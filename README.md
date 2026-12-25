@@ -221,12 +221,12 @@ Hammerspoon itself reloads or quits in the middle of the text.
 
 What this does not catch:
 
-- The last characters before the stop can reach whatever took the focus. Tests saw up to one in another
-  app, two in a panel, and four in a second window of the same app. If the app takes long to answer (20 to 40 ms),
+- The last characters before the stop can reach whatever took the focus. Tests saw up to two in another
+  app or in a panel, and four in a second window of the same app. If the app takes long to answer (20 to 40 ms),
   about 0.1 seconds of text can reach its second window. N counts these characters too, so look at the
   field before you send the rest.
 - A password field that takes the focus by itself, without a Return, a tab or a click. Tests saw up to
-  two characters in it before secure input stopped the text.
+  three characters in it before secure input stopped the text.
 - A window that opens late, about 0.25 seconds or more after a key, a click or a press by machands. The
   next text is refused, because the target is still the window that was in front before. Click the new
   window, or `open` its app without a URL, which takes the app's window in front. A Return inside a text
