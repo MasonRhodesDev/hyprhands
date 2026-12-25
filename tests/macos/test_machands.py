@@ -1307,6 +1307,114 @@ class LatchTest(MacTest):
         self.assertRefused(self.send(session, "click", x=10, y=10))
 
 
+class ProcessTimeoutTest(MacTest):
+    ACTIONS = [
+        ("click", {"x": 10, "y": 10}),
+        ("key", {"combo": "return"}),
+        ("ax_press", {"id": 1}),
+        ("type", {"text": "a\nb" * 20}),
+        ("launch", {"app": "App"}),
+        ("launch", {"app": "App", "url": "/tmp/b.txt"}),
+        ("bring", {"address": 77}),
+    ]
+
+    def begin(self):
+        self.mac.reload()
+        for flag in ("secure", "stopFile"):
+            self.mac.set(flag, False)
+        self.mac.advance(6)
+        self.mac.set("opens", {"after": 0.1, "stall": 60, "answersEarly": True})
+        session = self.hello()
+        self.assertTrue(self.finish(self.send(session, "tree"))["ok"])
+        self.mac.set("processTimeout", 1)
+        return session
+
+    def assertKept(self):
+        self.assertEqual(self.mac.do("look")["processTimeout"], 1)
+        self.mac.advance(6)
+        self.assertEqual(self.mac.do("look")["processTimeout"], 1)
+
+    def test_an_action_leaves_the_timeout_of_the_whole_process_alone(self):
+        for op, args in self.ACTIONS:
+            with self.subTest(op, **args):
+                reply = self.finish(self.send(self.begin(), op, **args))
+                self.assertTrue(reply["ok"], reply)
+                self.assertKept()
+
+    def test_an_action_that_ends_in_an_error_leaves_it_alone_too(self):
+        for op, args in self.ACTIONS:
+            with self.subTest(op, **args):
+                session = self.begin()
+                self.mac.set("stopFile", True)
+                self.assertRefused(self.finish(self.send(session, op, **args)))
+                self.assertKept()
+
+    def long_waits(self):
+        return [w for w in self.mac.do("front")["panelWaits"] if w > 0.05]
+
+    def in_panel(self):
+        self.addCleanup(self.mac.set, "panel", None)
+        self.mac.set("panel", 77)
+
+    def test_a_stall_of_the_panel_that_gets_the_text_never_blocks_for_long(self):
+        for stall, whole in ((2, True), (60, False)):
+            with self.subTest(stall=stall):
+                self.mac.set("panel", None)
+                session = self.begin()
+                self.in_panel()
+                self.assertTrue(self.finish(self.send(session, "key", combo="cmd+space"))["ok"])
+                before = len(self.mac.typed())
+                job = self.send(session, "type", text="x" * 400)
+                self.mac.advance(0.5)
+                self.mac.do("stall_panel", stall)
+                reply = self.finish(job)
+                typed = len(self.mac.typed()) - before
+                self.assertEqual(reply["ok"], whole, reply)
+                self.assertGreater(typed, 0)
+                if not whole:
+                    self.assertIn("did not answer for 3s", reply["error"])
+                    self.assertIn("typed %d of 400" % typed, reply["error"])
+                self.assertGreater(max(self.mac.do("front")["panelWaits"]), 0)
+                self.assertEqual(self.long_waits(), [])
+                self.assertKept()
+                self.mac.do("stall_panel", 0)
+
+    def test_a_stalled_panel_that_appears_blocks_once_and_not_on_each_try(self):
+        session = self.begin()
+        job = self.send(session, "type", text="x" * 200)
+        self.mac.advance(0.5)
+        self.in_panel()
+        self.mac.do("stall_panel", 60)
+        reply = self.finish(job)
+        self.assertIn("did not answer for 3s", reply["error"])
+        self.assertEqual(self.long_waits(), [1])
+
+    def test_open_waits_for_a_stalled_panel_without_blocking_most_of_the_time(self):
+        session = self.begin()
+        self.in_panel()
+        self.mac.do("stall_panel", 60)
+        self.assertFalse(self.finish(self.send(session, "launch", app="App"))["ok"])
+        self.assertLessEqual(len(self.long_waits()), 6)
+        self.mac.do("stall_panel", 0)
+        self.mac.set("panel", None)
+        self.mac.advance(6)
+        self.assertTrue(self.finish(self.send(session, "launch", app="App"))["ok"])
+
+    def test_a_text_or_an_open_that_fails_partway_leaves_it_alone_too(self):
+        for name, op, args, fault in (
+            ("app stalls", "type", {"text": "x" * 200}, lambda: self.mac.do("stall", 60)),
+            ("other app", "type", {"text": "x" * 200}, lambda: self.mac.do("other_app_after", 0.3, "Other")),
+            ("stopped", "type", {"text": "x" * 200}, lambda: self.mac.at_time.append((self.mac.clock() + 0.5, lambda: self.mac.set("stopFile", True)))),
+            ("not found", "launch", {"app": "App"}, lambda: self.mac.set("opens", {"after": 0.1, "stall": 0, "fails": "Unable to find"})),
+            ("never in front", "launch", {"app": "App"}, lambda: self.mac.set("opens", {"after": 0.1, "stall": 0, "never": True})),
+        ):
+            with self.subTest(name):
+                session = self.begin()
+                fault()
+                self.assertFalse(self.finish(self.send(session, op, **args))["ok"])
+                self.assertKept()
+
+
 class PasswordFieldTest(MacTest):
     PASSWORD = "AXSecureTextField"
 
