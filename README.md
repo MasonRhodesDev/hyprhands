@@ -206,7 +206,8 @@ pressed anything since it was loaded, the target is the window in front when the
 
 Before every character, typing checks all of the above and that the target's app is in front. At every
 second character it also asks that app for its focused window, and less often if the app takes long to
-answer. An app that is busy does not answer, so the next character waits. If no answer comes within 3 seconds, typing stops. After
+answer. An app that is busy does not answer, so typing waits. One character can already be on its way
+then. If no answer comes within 3 seconds, typing stops. After
 a Return, a tab, a key, a click, or an opened app it first waits 0.2 seconds so that focus can move,
 and asks for the focused element until the app has answered twice. If that is a password field, typing
 stops. Every refusal and every stop says `typed N of M characters`.
@@ -219,9 +220,17 @@ What this does not catch:
   field before you send the rest.
 - A password field that takes the focus by itself, without a Return, a tab or a click. Tests saw up to
   two characters in it before secure input stopped the text.
+- A window that opens late, about 0.25 seconds or more after a key, a click or a press by machands. The
+  next text is refused, because the target is still the window that was in front before. Click the new
+  window, or `open` its app, which takes the app's window in front. An app that first shows a splash
+  window needs a second `open` as well.
+- A key that machands presses after the owner switched windows. Only text is held back, so the key goes
+  to the owner's window, and that window is the target from then on. Clicks do the same.
 - After a click or a key, an app that comes to the front only after the old one has answered twice.
   The text goes to the old one until then. Use `open`, which waits for the right app.
-- An app that never reports a focused window. Only the app is checked there, not the window.
+- An app that never reports a focused window. Only the app is checked there, not the window, and `open`
+  takes 3 seconds longer. An app without an accessibility server gets no text at all, because it looks
+  like one that is busy.
 - A panel that takes the keyboard without being the app in front, such as Spotlight.
 - An app that answers before it has moved the focus, for example a page that opens a password field a
   second later.

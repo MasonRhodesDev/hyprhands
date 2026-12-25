@@ -30,6 +30,7 @@ local ANSWER_TIMEOUT = 0.05
 local ANSWER_GAP = 0.03
 local ANSWER_PROMPT = 0.01
 local ANSWER_LIMIT = 3
+local BUSY_GAP = 0.25
 local OPEN_GAP = 0.05
 local OPEN_LIMIT = 20
 local WINDOWLESS_AFTER = 3
@@ -609,7 +610,7 @@ local function settle(last, deadline)
   if front and last and sameWindow(front, last) then
     setTarget(front)
   elseif now() < deadline then
-    settleTimer = hs.timer.doAfter(ANSWER_GAP, function() settle(front, deadline) end)
+    settleTimer = hs.timer.doAfter(front and ANSWER_GAP or BUSY_GAP, function() settle(front, deadline) end)
   end
 end
 

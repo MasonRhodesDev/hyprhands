@@ -778,17 +778,26 @@ class SlowAppTest(MacTest):
         self.assertTrue(self.type(session, "user\n" + self.SECRET)["ok"])
 
     def test_plain_text_waits_for_a_stalled_app_and_arrives_whole(self):
-        for stall in (0.02, 0.5, 1, 2.8):
-            with self.subTest(stall=stall):
+        for stall, at in [(s, a) for s in (0.02, 0.5, 1, 2.8) for a in (0.5, 0.503)]:
+            with self.subTest(stall=stall, at=at):
                 session = self.stalling_app(0, False)
                 job = self.send(session, "type", text="x" * 400)
-                self.mac.advance(0.5)
+                self.mac.advance(at)
                 before = len(self.mac.posted())
                 self.mac.do("stall", stall)
                 self.assertEqual(self.finish(job).get("typed"), 400)
                 self.assertEqual(self.landed(False), "x" * 400)
-                self.assertFalse(any(e["busy"] for e in self.mac.posted()[before:]))
+                self.assertLessEqual(sum(e["busy"] for e in self.mac.posted()[before:] if e["kind"] == "keyDown"), 1)
                 self.assertLessEqual(self.front()["longestWait"], 0.05)
+
+    def test_a_key_blocks_hammerspoon_only_a_little_while_the_app_stalls(self):
+        session = self.stalling_app(0, False)
+        self.mac.do("stall", 60)
+        self.assertTrue(self.send(session, "key", combo="tab")["ok"])
+        self.mac.advance(10)
+        self.assertGreater(self.front()["asked"], 3)
+        self.assertLess(self.front()["asked"], 15)
+        self.assertLessEqual(self.front()["longestWait"], 0.05)
 
     def test_plain_text_stops_with_a_count_when_the_app_stalls_for_good(self):
         session = self.stalling_app(0, False)
