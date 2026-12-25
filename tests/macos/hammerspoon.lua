@@ -111,6 +111,7 @@ local front = {}
 
 local function resetFront()
   front.queue, front.landed, front.busyUntil, front.asked, front.longestWait = {}, {}, 0, 0, 0
+  front.panelWaits = {}
   front.pid, front.name, front.window, front.windows = 1, "Before", nil, 0
 end
 
@@ -154,8 +155,14 @@ local function answer(element)
   if front.asked == mac.secureAtRequest then mac.secure = true end
   if front.asked == mac.ownerAtRequest then dispatched[#dispatched + 1] = mac.newEvent("keyDown") end
   if mac.noAccessibility then return false end
+  if element.isPanel then
+    local wait = math.min(math.max(0, (mac.panelBusyUntil or 0) - mac.clock), element.timeout or mac.processTimeout)
+    front.panelWaits[#front.panelWaits + 1] = wait
+    mac.clock = mac.clock + wait
+    return mac.clock >= (mac.panelBusyUntil or 0)
+  end
   if mac.answerTime then mac.clock = mac.clock + mac.answerTime end
-  local wait = math.min(math.max(0, front.busyUntil - mac.clock), element.timeout or 0.25)
+  local wait = math.min(math.max(0, front.busyUntil - mac.clock), element.timeout or mac.processTimeout)
   front.longestWait = math.max(front.longestWait, wait)
   mac.clock = mac.clock + wait
   return mac.clock >= front.busyUntil
@@ -249,10 +256,12 @@ function tapMethods:start() self.enabled = mac.tapCanStart return self end
 function tapMethods:stop() self.enabled = false return self end
 function tapMethods:isEnabled() return self.enabled end
 
+local systemElement
 local elementMethods = {}
 elementMethods.__index = elementMethods
 function elementMethods:attributeValue(name)
-  if (self.inApp or name == "AXFocusedApplication") and not answer(self) then return nil, "Messaging failed" end
+  if self == systemElement then self.isPanel = mac.panel ~= nil end
+  if (self.inApp or self.isPanel or name == "AXFocusedApplication") and not answer(self) then return nil, "Messaging failed" end
   if self.errors[name] then return nil, self.errors[name] end
   return self.attributes[name]
 end
@@ -272,7 +281,8 @@ end
 
 local field = newElement({ AXRole = "AXTextField", AXTitle = "Account", AXValue = "hunter2" })
 local appElement = newElement({ AXRole = "AXApplication", AXTitle = "App", AXChildren = { field } })
-local systemElement = newElement({ AXFocusedUIElement = field })
+systemElement = newElement({ AXFocusedUIElement = field })
+function systemElement:setTimeout(seconds) mac.processTimeout = seconds return self end
 setmetatable(systemElement.attributes, { __index = function(_, name)
   if name ~= "AXFocusedApplication" then return nil end
   local holder = newElement({})
@@ -426,11 +436,16 @@ hs = {
   },
   application = {
     frontmostApplication = function() return app end,
-    applicationForPID = function() return { name = function() return "Panel" end } end,
+    applicationForPID = function() return { isPanel = true, name = function() return "Panel" end } end,
   },
   axuielement = {
     systemWideElement = function() return systemElement end,
-    applicationElement = function() return appElement end,
+    applicationElement = function(which)
+      if not which.isPanel then return appElement end
+      local panel = newElement({ AXRole = "AXApplication" })
+      panel.isPanel = true
+      return panel
+    end,
     windowElement = function() return namedWindow end,
   },
   eventtap = {
@@ -473,6 +488,7 @@ function commands.load(path)
   timers, taps, frames, dispatched = {}, {}, {}, {}
   resetFront()
   showWindow()
+  mac.processTimeout = 6
   Machands = dofile(path)
 end
 
@@ -481,7 +497,7 @@ function commands.advance(seconds) advance(seconds) end
 function commands.clock() return mac.clock end
 function commands.set(name, value) mac[name] = value end
 function commands.front()
-  return { landed = front.landed, asked = front.asked, longestWait = front.longestWait, pid = front.pid }
+  return { landed = front.landed, asked = front.asked, longestWait = front.longestWait, panelWaits = front.panelWaits, pid = front.pid }
 end
 function commands.reset_front() resetFront() showWindow() end
 function commands.new_window() showWindow() end
@@ -491,6 +507,7 @@ function commands.stall(seconds)
   front.busyUntil = mac.clock + seconds
   after(seconds + 0.01, handleQueue)
 end
+function commands.stall_panel(seconds) mac.panelBusyUntil = mac.clock + seconds end
 function commands.focused_element(present) appElement.attributes.AXFocusedUIElement = present and field or nil end
 function commands.tap_off() for _, tap in ipairs(taps) do tap:stop() end end
 function commands.unnamed_element(err)
@@ -511,7 +528,7 @@ end
 function commands.look()
   local shown = 0
   for _ in pairs(frames) do shown = shown + 1 end
-  return { posted = posted, frames = shown, field = field.attributes.AXValue, down = sorted(down) }
+  return { posted = posted, frames = shown, field = field.attributes.AXValue, down = sorted(down), processTimeout = mac.processTimeout }
 end
 
 for line in io.lines() do

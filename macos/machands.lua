@@ -28,6 +28,7 @@ local TYPE_LIMIT = 28
 local FOCUS_SETTLE = 0.2
 local ANSWER_TIMEOUT = 0.05
 local ANSWER_GAP = 0.03
+local NO_ANSWER = "Messaging failed"
 local ANSWER_PROMPT = 0.01
 local ANSWER_LIMIT = 3
 local BUSY_GAP = 0.25
@@ -56,6 +57,7 @@ local treeBases = {}
 local jobs = {}
 local typing = nil
 local helperHeight = 0
+local askHolderAfter = 0
 local opening = nil
 local target = nil
 local targetUnknown = nil
@@ -589,11 +591,21 @@ local function frontApp()
   return app and { app = app, pid = app:pid(), name = app:name() or "an app without a name" }
 end
 
-local function askHolder()
-  local system = hs.axuielement.systemWideElement()
-  system:setTimeout(ANSWER_TIMEOUT)
-  local holder, err = system:attributeValue("AXFocusedApplication")
-  system:setTimeout(AX_TIMEOUT)
+local function isStalled(pid)
+  local app = hs.application.applicationForPID(pid)
+  local root = app and hs.axuielement.applicationElement(app)
+  if not root then return false end
+  root:setTimeout(ANSWER_TIMEOUT)
+  local _, err = root:attributeValue("AXRole")
+  return err == NO_ANSWER
+end
+
+local function askHolder(front)
+  if now() < askHolderAfter then return nil, false end
+  if target and target.holder ~= front.pid and isStalled(target.holder) then return nil, false end
+  local asked = now()
+  local holder, err = hs.axuielement.systemWideElement():attributeValue("AXFocusedApplication")
+  if err == NO_ANSWER then askHolderAfter = now() + (now() - asked) * ASK_SHARE end
   return holder and holder:pid(), not err or ANSWERS_WITHOUT_VALUE[err] == true
 end
 
@@ -603,7 +615,7 @@ local function askWindow(front)
   front.root:setTimeout(ANSWER_TIMEOUT)
   local window, err = front.root:attributeValue("AXFocusedWindow")
   if err and not ANSWERS_WITHOUT_VALUE[err] then return false end
-  local holder, answered = askHolder()
+  local holder, answered = askHolder(front)
   front.window, front.holder = window, holder or front.pid
   return answered
 end
