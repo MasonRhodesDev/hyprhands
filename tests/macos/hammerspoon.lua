@@ -111,7 +111,20 @@ local front = {}
 
 local function resetFront()
   front.queue, front.landed, front.busyUntil, front.asked, front.longestWait = {}, {}, 0, 0, 0
-  front.pid = 1
+  front.pid, front.name, front.window, front.windows = 1, "Before", nil, 0
+end
+
+local newElement
+
+local function showWindow()
+  front.windows = front.windows + 1
+  front.window = newElement({ AXRole = "AXWindow" })
+  front.window.id = front.windows
+end
+
+local function bringForward(name)
+  front.pid, front.name = front.pid + 1, name
+  showWindow()
 end
 
 resetFront()
@@ -123,7 +136,9 @@ end
 local function handleQueue()
   while #front.queue > 0 and mac.clock >= front.busyUntil do
     local event = table.remove(front.queue, 1)
-    front.landed[#front.landed + 1] = { key = event.key, text = event.text, secure = mac.secure }
+    front.landed[#front.landed + 1] = {
+      key = event.key, text = event.text, secure = mac.secure, pid = front.pid, window = front.windows,
+    }
     if mac.handling and movesFocus(event) then
       front.busyUntil = mac.clock + mac.handling
       after(mac.handling, function()
@@ -139,6 +154,7 @@ local function answer(element)
   if front.asked == mac.secureAtRequest then mac.secure = true end
   if front.asked == mac.ownerAtRequest then dispatched[#dispatched + 1] = mac.newEvent("keyDown") end
   if mac.noAccessibility then return false end
+  if mac.answerTime then mac.clock = mac.clock + mac.answerTime end
   local wait = math.min(math.max(0, front.busyUntil - mac.clock), element.timeout or 0.25)
   front.longestWait = math.max(front.longestWait, wait)
   mac.clock = mac.clock + wait
@@ -208,7 +224,8 @@ function eventMethods:setUnicodeString(text) self.text, self.flags = text, {} re
 function eventMethods:post()
   posted[#posted + 1] = {
     kind = self.kind, key = self.key, text = self.text, at = mac.clock, secure = mac.secure,
-    flags = sorted(self.flags), tag = self.props.eventSourceUserData,
+    flags = sorted(self.flags), tag = self.props.eventSourceUserData, pid = front.pid, window = front.windows,
+    busy = mac.clock < front.busyUntil,
   }
   press(self)
   dispatched[#dispatched + 1] = self
@@ -244,7 +261,7 @@ function elementMethods:actionNames() return { "AXPress" } end
 function elementMethods:performAction() return self end
 function elementMethods:setTimeout(seconds) self.timeout = seconds return self end
 
-local function newElement(attributes)
+function newElement(attributes)
   return setmetatable({ attributes = attributes, errors = {} }, elementMethods)
 end
 
@@ -253,6 +270,10 @@ local appElement = newElement({ AXRole = "AXApplication", AXTitle = "App", AXChi
 local systemElement = newElement({ AXFocusedUIElement = field })
 appElement.attributes.AXFocusedUIElement = field
 appElement.inApp, field.inApp = true, true
+showWindow()
+setmetatable(appElement.attributes, { __index = function(_, name)
+  if name == "AXFocusedWindow" and not mac.windowless then return front.window end
+end })
 
 local screen = {}
 function screen:fullFrame() return { x = 0, y = 0, w = 1440, h = 900 } end
@@ -261,7 +282,8 @@ function screen:name() return "Screen" end
 function screen:id() return 1 end
 
 local app = {}
-function app:name() return "App" end
+function app:name() return front.name end
+function app:path() return "/Applications/" .. front.name .. ".app" end
 function app:bundleID() return "app.example" end
 function app:pid() return front.pid end
 function app:focusedWindow() return nil end
@@ -282,9 +304,13 @@ local function named(names)
   return out
 end
 
-local function openApp()
+local function openApp(finished)
+  after(0.05, function()
+    if mac.opens.fails then finished(1, "", mac.opens.fails .. "\n") else finished(0, "", "") end
+  end)
+  if mac.opens.fails or mac.opens.never then return end
   after(mac.opens.after, function()
-    front.pid = front.pid + 1
+    bringForward("App")
     if mac.opens.answersEarly then
       after(mac.opens.stall, function() mac.secure = true end)
       return
@@ -297,6 +323,12 @@ local function openApp()
   end)
 end
 
+local namedWindow = newElement({ AXRole = "AXWindow" })
+
+local function showNamed()
+  front.windows, front.window = 77, namedWindow
+end
+
 local keyMap = named("return tab escape delete space a b c h cmd alt ctrl shift fn")
 
 hs = {
@@ -307,6 +339,7 @@ hs = {
   caffeinate = { sessionProperties = function() return { CGSSessionScreenIsLocked = mac.locked } end },
   fs = {
     mkdir = function() return true end,
+    pathToAbsolute = function(path) return path end,
     attributes = function(path)
       if mac.stopFile and string.sub(path, -5) == "/stop" then return { mode = "file" } end
     end,
@@ -335,13 +368,20 @@ hs = {
   mouse = { absolutePosition = function() return mac.pointer or { x = 700, y = 400 } end },
   screen = { mainScreen = function() return screen end, allScreens = function() return { screen } end },
   canvas = { windowLevels = { screenSaver = 1 }, new = newCanvas },
-  task = { new = function() return { start = openApp } end },
+  task = { new = function(_, finished) return { start = function() openApp(finished) end } end },
   keycodes = { map = keyMap },
-  window = { focusedWindow = function() return nil end },
-  application = { frontmostApplication = function() return app end },
+  window = {
+    focusedWindow = function() return nil end,
+    get = function(id)
+      if id ~= 77 then return nil end
+      return { application = function() return app end, focus = function() after(mac.bringAfter or 0, showNamed) end }
+    end,
+  },
+  application = { frontmostApplication = function() return app end, infoForBundlePath = function() return nil end },
   axuielement = {
     systemWideElement = function() return systemElement end,
     applicationElement = function() return appElement end,
+    windowElement = function() return namedWindow end,
   },
   eventtap = {
     isSecureInputEnabled = function() return mac.secure end,
@@ -382,6 +422,7 @@ function commands.load(path)
   for _, tap in ipairs(taps) do tap:stop() end
   timers, taps, frames, dispatched = {}, {}, {}, {}
   resetFront()
+  showWindow()
   Machands = dofile(path)
 end
 
@@ -389,8 +430,13 @@ function commands.call(body) return Machands.call(body) end
 function commands.advance(seconds) advance(seconds) end
 function commands.clock() return mac.clock end
 function commands.set(name, value) mac[name] = value end
-function commands.front() return front end
-function commands.reset_front() resetFront() end
+function commands.front()
+  return { landed = front.landed, asked = front.asked, longestWait = front.longestWait, pid = front.pid }
+end
+function commands.reset_front() resetFront() showWindow() end
+function commands.new_window() showWindow() end
+function commands.other_app(name) bringForward(name) end
+function commands.other_app_after(seconds, name) after(seconds, function() bringForward(name) end) end
 function commands.stall(seconds)
   front.busyUntil = mac.clock + seconds
   after(seconds + 0.01, handleQueue)

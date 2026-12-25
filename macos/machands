@@ -6,7 +6,7 @@ Accessibility grants. Coordinates are logical points of the driven screen, origi
   machands shot [--out F] [--native]   capture the screen to a file and print its path
   machands click X Y [--right] [--double]
   machands move X Y
-  machands type TEXT
+  machands type TEXT                   into the window that open, click, key or press put in front
   machands key COMBO                   e.g. cmd+space, return, cmd+shift+t
   machands scroll NOTCHES [--at X Y]   positive scrolls down
   machands tree [--all] [--json]       labelled controls of the front app, with ids
@@ -14,7 +14,7 @@ Accessibility grants. Coordinates are logical points of the driven screen, origi
   machands focused                     the focused text field
   machands state                       front window, cursor, takeover
   machands windows                     on-screen windows, front first
-  machands open APP [URL]
+  machands open APP [URL]              returns once a window of APP is in front
   machands stop | resume               refuse all input until resume
   machands serve [--monitor NAME]      hyprhands framed protocol on stdio, for jev over ssh
   machands mcp                         an MCP server on stdio
@@ -113,16 +113,22 @@ def finish_job(op, job, listeners):
                 raise HandsError("the " + op + " job did not finish in time")
             if terminal_closed.is_set() or any(hung_up(stream) for stream in listeners if stream):
                 raise HandsError("the client went away during " + op)
-    finally:
+    except HandsError as stopped:
+        count = pending and cancel_job(job)
+        if count:
+            raise HandsError("%s; %s" % (stopped, count))
+        raise
+    except BaseException:
         if pending:
             cancel_job(job)
+        raise
 
 
 def cancel_job(job):
     try:
-        raw_call({"op": "cancel", "job": job})
+        return raw_call({"op": "cancel", "job": job}).get("count")
     except HandsError:
-        pass
+        return None
 
 
 def call(req, listeners=()):
@@ -324,7 +330,7 @@ TOOLS = [
     },
     {
         "name": "type_text",
-        "description": "Type text into the focused control. Refused while macOS secure input is on (a password field).",
+        "description": "Type text into the window that open_app or your last click, key or press put in front. Refused when another window has the focus, and while macOS secure input is on (a password field). An error says how many characters were typed; look at the screen, then open the app or click the window again before you send the rest.",
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
     },
     {
@@ -358,7 +364,7 @@ TOOLS = [
     },
     {
         "name": "open_app",
-        "description": "Open or bring forward an app by name (System Settings, Chromium, Finder), optionally with a URL or a file path.",
+        "description": "Open or bring forward an app by name (System Settings, Chromium, Finder), optionally with a URL or a file path. Returns once its window is in front, or fails after 20 seconds. type_text then types only into that window.",
         "inputSchema": {"type": "object", "properties": {"app": {"type": "string"}, "url": {"type": "string"}}, "required": ["app"]},
     },
 ]
@@ -396,7 +402,6 @@ def run_tool(name, args):
             return [{"type": "text", "text": describe_state(s("state"))}]
         if name == "open_app":
             s("launch", app=args["app"], url=args.get("url"))
-            time.sleep(0.8)
             return [{"type": "text", "text": describe_state(s("state"))}]
     raise HandsError("no tool " + name)
 

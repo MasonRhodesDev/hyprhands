@@ -28,12 +28,21 @@ local TYPE_LIMIT = 28
 local FOCUS_SETTLE = 0.2
 local ANSWER_TIMEOUT = 0.05
 local ANSWER_GAP = 0.03
+local ANSWER_PROMPT = 0.01
 local ANSWER_LIMIT = 3
+local OPEN_GAP = 0.05
+local OPEN_LIMIT = 20
+local WINDOWLESS_AFTER = 3
+local ASK_SHARE = 3
 local CLIENT_GONE = 3
 local MAX_CLICKS = 3
 local JOB_TTL = 120
 local PASSWORD_FIELD = "AXSecureTextField"
 local NO_SUCH_ATTRIBUTE = "Attribute is not supported by target"
+local ANSWERS_WITHOUT_VALUE = {
+  [NO_SUCH_ATTRIBUTE] = true, ["Requested value does not exist"] = true,
+  ["Function or method not implemented"] = true,
+}
 
 local sessions = {}
 local idled = {}
@@ -42,6 +51,11 @@ local refBase = 0
 local treeBases = {}
 local jobs = {}
 local typing = nil
+local opening = nil
+local target = nil
+local targetUnknown = nil
+local settling = false
+local settleTimer = nil
 local ripples = {}
 local nextId = 0
 local overlay = nil
@@ -228,8 +242,18 @@ local function closeOverlay()
   end
 end
 
+local function stopSettling()
+  if settleTimer then settleTimer:stop() settleTimer = nil end
+end
+
+local function loseTarget(why)
+  stopSettling()
+  target, targetUnknown, settling = nil, why, false
+end
+
 local function holdInput(why)
   cooloff = { since = now(), why = why }
+  if settling then loseTarget(why .. " before the window in front was known") end
 end
 
 local function latch(reason)
@@ -505,8 +529,8 @@ local function captureTo(s, path, format, logical)
   return w, h
 end
 
-local function stillTyping(job)
-  if sessions[job.typist.id] ~= job.typist then
+local function stillDriven(job)
+  if sessions[job.driver.id] ~= job.driver then
     job.ended = job.ended or "its session ended"
   elseif now() - job.polled > CLIENT_GONE then
     job.ended = job.ended or "its client went away"
@@ -524,7 +548,10 @@ local function refuseInput(s, job)
   if quiet < COOLOFF then
     error(string.format("refused: %s %.0fs ago (input resumes %ds after that)", cooloff.why, quiet, COOLOFF))
   end
-  if typing and typing ~= job and stillTyping(typing) then error("refused: another text is still being typed") end
+  if typing and typing ~= job and stillDriven(typing) then error("refused: another text is still being typed") end
+  if opening and opening ~= job and stillDriven(opening) then
+    error("refused: " .. opening.awaits .. " is still being brought to the front")
+  end
   if exists(STOP_FILE) then error("refused: the stop file exists (machands resume clears it)") end
   if screenLocked() then error("refused: the screen is locked") end
   if hs.eventtap.isSecureInputEnabled() then
@@ -552,6 +579,47 @@ local function focusMayMove()
   focusMoving = true
 end
 
+local function frontApp()
+  local app = hs.application.frontmostApplication()
+  return app and { app = app, pid = app:pid(), name = app:name() or "an app without a name" }
+end
+
+local function askWindow(front)
+  front.root = hs.axuielement.applicationElement(front.app)
+  if not front.root then return false end
+  front.root:setTimeout(ANSWER_TIMEOUT)
+  local window, err = front.root:attributeValue("AXFocusedWindow")
+  if err and not ANSWERS_WITHOUT_VALUE[err] then return false end
+  front.window = window
+  return true
+end
+
+local function sameWindow(a, b)
+  return a.pid == b.pid and a.window == b.window
+end
+
+local function setTarget(front)
+  target, targetUnknown, settling = front, nil, false
+end
+
+local function settle(last, deadline)
+  settleTimer = nil
+  local front = frontApp()
+  if not (front and askWindow(front)) then front = nil end
+  if front and last and sameWindow(front, last) then
+    setTarget(front)
+  elseif now() < deadline then
+    settleTimer = hs.timer.doAfter(ANSWER_GAP, function() settle(front, deadline) end)
+  end
+end
+
+local function retarget()
+  focusMayMove()
+  stopSettling()
+  target, targetUnknown, settling = nil, nil, true
+  settleTimer = hs.timer.doAfter(FOCUS_SETTLE, function() settle(nil, now() + ANSWER_LIMIT) end)
+end
+
 local function click(s, x, y, button, count)
   local p = toGlobal(s.screen, x, y)
   aimed(s, x, y)
@@ -567,7 +635,7 @@ local function click(s, x, y, button, count)
     post(u)
     hs.timer.usleep(30000)
   end
-  focusMayMove()
+  retarget()
   ripple(s.screen, x, y)
 end
 
@@ -613,30 +681,84 @@ local function typeChar(s, ch)
   if string.find(ch, "%c") then focusMayMove() end
 end
 
-local function typingStopped(job, why)
-  error(string.format("the typing stopped after %d of %d characters: %s", job.typed, job.length, why))
+local function typedCount(job)
+  return job.length and string.format("typed %d of %d characters", job.typed, job.length)
 end
 
 local function pause(s, job, delay)
   hs.coroutineApplicationYield(delay)
-  if not stillTyping(job) then typingStopped(job, job.ended) end
-  if now() - job.started > TYPE_LIMIT then typingStopped(job, "it took longer than " .. TYPE_LIMIT .. "s") end
+  if not stillDriven(job) then error("the " .. job.what .. " stopped: " .. job.ended) end
+  if now() - job.started > job.limit then
+    error("the " .. job.what .. " stopped: it took longer than " .. job.limit .. "s")
+  end
   refuseInput(s, job)
 end
 
-local function answeringApp()
-  local app = hs.application.frontmostApplication()
-  local root = app and hs.axuielement.applicationElement(app)
-  if not root then return nil end
-  root:setTimeout(ANSWER_TIMEOUT)
-  local el, err = root:attributeValue("AXFocusedUIElement")
-  if err and err ~= NO_SUCH_ATTRIBUTE then return nil end
-  if not el then return app:pid() end
+local function unanswered()
+  error("the typing stopped: the app in front did not answer for " .. ANSWER_LIMIT .. "s, so the focus is unknown")
+end
+
+local function refuseOtherWindow(front)
+  local where = front and front.name .. " is in front" or "no app is in front"
+  if front and front.pid == target.pid then where = "another window of " .. front.name .. " has the focus" end
+  error("refused: the text is for a window of " .. target.name .. ", but " .. where
+    .. "; open the app or click the window first")
+end
+
+local function inTargetApp(s, job)
+  local front = frontApp()
+  if target and not (front and front.pid == target.pid) then
+    refuseInput(s, job)
+    refuseOtherWindow(front)
+  end
+  return front
+end
+
+local function inTargetWindow(s, job, front)
+  if target and not sameWindow(front, target) then
+    refuseInput(s, job)
+    refuseOtherWindow(front)
+  end
+end
+
+local function holdTarget(s, job)
+  local deadline = now() + ANSWER_LIMIT
+  while true do
+    local front = inTargetApp(s, job)
+    local asked = now()
+    if target and asked < job.askAgain then return end
+    if front and askWindow(front) then
+      local took = now() - asked
+      job.askAgain = now() + took * ASK_SHARE
+      inTargetWindow(s, job, front)
+      if not target then setTarget(front) end
+      if took < ANSWER_PROMPT then
+        refuseInput(s, job)
+      else
+        pause(s, job, TYPE_PACE)
+        inTargetApp(s, job)
+      end
+      return
+    else
+      job.askAgain = 0
+      if now() > deadline then unanswered() end
+      pause(s, job, ANSWER_GAP)
+    end
+  end
+end
+
+local function answeringFront(s, job)
+  local front = inTargetApp(s, job)
+  if not (front and askWindow(front)) then return nil end
+  inTargetWindow(s, job, front)
+  local el, err = front.root:attributeValue("AXFocusedUIElement")
+  if err and not ANSWERS_WITHOUT_VALUE[err] then return nil end
+  if not el then return front end
   el:setTimeout(ANSWER_TIMEOUT)
   local subrole, unread = subroleOf(el)
   if subrole == PASSWORD_FIELD then error("refused: a password field has the keyboard, and it is the owner's") end
   if unread then return nil end
-  return app:pid()
+  return front
 end
 
 local function awaitFocus(s, job)
@@ -644,21 +766,28 @@ local function awaitFocus(s, job)
   local deadline = now() + ANSWER_LIMIT
   local answered = nil
   while true do
-    local app = answeringApp()
-    if app and app == answered then break end
-    answered = app
-    if now() > deadline then
-      typingStopped(job, "the app in front did not answer for " .. ANSWER_LIMIT .. "s, so the focus is unknown")
+    local front = answeringFront(s, job)
+    if front and answered and sameWindow(front, answered) then
+      answered = front
+      break
     end
+    answered = front
+    if now() > deadline then unanswered() end
     pause(s, job, ANSWER_GAP)
   end
   pause(s, job, TYPE_PACE)
+  if not target then setTarget(answered) end
   focusMoving = false
 end
 
-local function startJob(work, typist)
+local function plainError(err)
+  return (tostring(err):gsub("^.-:%d+: ", ""))
+end
+
+local function startJob(work, driven)
   local id = newId("j")
-  local job = { started = now(), polled = now(), typist = typist }
+  local job = driven or {}
+  job.started, job.polled = now(), now()
   jobs[id] = job
   coroutine.wrap(function()
     local ok, result = pcall(work, job)
@@ -667,7 +796,7 @@ local function startJob(work, typist)
       result.ok = true
       job.result = result
     else
-      job.result = { ok = false, error = (tostring(result):gsub("^.-:%d+: ", "")) }
+      job.result = { ok = false, error = plainError(result) }
     end
   end)()
   return { pending = id }
@@ -805,7 +934,7 @@ function ops.ax_press(req)
   local el = ref(req)
   local ok, err = el:performAction("AXPress")
   agentCursor = hs.mouse.absolutePosition()
-  focusMayMove()
+  retarget()
   return { done = ok ~= nil and ok ~= false and err == nil }
 end
 
@@ -814,7 +943,7 @@ function ops.ax_focus(req)
   refuseInput(s)
   local el = ref(req)
   local ok, err = el:setAttributeValue("AXFocused", true)
-  focusMayMove()
+  retarget()
   return { done = ok ~= nil and ok ~= false and err == nil }
 end
 
@@ -886,31 +1015,75 @@ function ops.key(req)
   local s = session(req)
   refuseInput(s)
   key(s, req.combo)
+  retarget()
   return {}
 end
 
+local function typeText(s, job, text)
+  typing = job
+  stopSettling()
+  if targetUnknown then
+    error("refused: the window for the text is not known (" .. targetUnknown .. "); open the app or click the window first")
+  end
+  for _, code in utf8.codes(text) do
+    if focusMoving then awaitFocus(s, job) else pause(s, job, TYPE_PACE) end
+    holdTarget(s, job)
+    typeChar(s, utf8.char(code))
+    job.typed = job.typed + 1
+  end
+  if focusMoving then retarget() end
+  return { typed = job.length }
+end
+
 function ops.type(req)
-  local s = session(req)
   local text = req.text
   if type(text) ~= "string" then error("text must be a string") end
   local length = utf8.len(text)
   if length == nil then error("text is not valid UTF-8") end
-  local _, breaks = string.gsub(text, "%c", "")
-  local seconds = length * TYPE_COST + breaks * (FOCUS_SETTLE + ANSWER_GAP)
-  if seconds > TYPE_SECONDS then
-    error(string.format("text needs about %.0fs to type and the limit is %ds; send it in parts", seconds, TYPE_SECONDS))
-  end
-  refuseInput(s)
-  return startJob(function(job)
-    typing = job
-    job.typed, job.length = 0, length
-    for _, code in utf8.codes(text) do
-      if focusMoving then awaitFocus(s, job) else pause(s, job, TYPE_PACE) end
-      typeChar(s, utf8.char(code))
-      job.typed = job.typed + 1
+  local job = { what = "typing", limit = TYPE_LIMIT, typed = 0, length = length, askAgain = 0 }
+  local function counted(work)
+    return function(...)
+      local ok, result = pcall(work, ...)
+      if not ok then error(plainError(result) .. "; " .. typedCount(job), 0) end
+      return result
     end
-    return { typed = length }
-  end, s)
+  end
+  return counted(function()
+    local s = session(req)
+    job.driver = s
+    local _, breaks = string.gsub(text, "%c", "")
+    local seconds = length * TYPE_COST + breaks * (FOCUS_SETTLE + ANSWER_GAP)
+    if seconds > TYPE_SECONDS then
+      error(string.format("text needs about %.0fs to type and the limit is %ds; send it in parts", seconds, TYPE_SECONDS))
+    end
+    refuseInput(s)
+    return startJob(counted(function() return typeText(s, job, text) end), job)
+  end)()
+end
+
+local function awaitFront(s, job, arrived)
+  loseTarget(job.awaits .. " did not come to the front")
+  opening = job
+  local seen, since = nil, nil
+  while true do
+    pause(s, job, OPEN_GAP)
+    local front = arrived(frontApp())
+    if front and not askWindow(front) then front = nil end
+    if not (front and seen and sameWindow(front, seen)) then
+      seen, since = front, now()
+    elseif front.window or now() - since > WINDOWLESS_AFTER then
+      break
+    end
+  end
+  setTarget(seen)
+  focusMayMove()
+  local info = windowInfo(s.screen, frontWindow())
+  return { address = info and info.address, window = info }
+end
+
+local function bringing(s, what, start)
+  local job = { what = "wait for " .. what, awaits = what, limit = OPEN_LIMIT, driver = s }
+  return startJob(function() return awaitFront(s, job, start(job)) end, job)
 end
 
 function ops.bring(req)
@@ -918,12 +1091,37 @@ function ops.bring(req)
   refuseInput(s)
   local w = hs.window.get(tonumber(req.address))
   if not w then error("no window " .. tostring(req.address)) end
-  w:focus()
-  agentCursor = hs.mouse.absolutePosition()
-  focusMayMove()
-  return {}
+  local app, element = w:application(), hs.axuielement.windowElement(w)
+  return bringing(s, "the window of " .. app:name(), function()
+    w:focus()
+    agentCursor = hs.mouse.absolutePosition()
+    return function(front)
+      if front and front.pid == app:pid() and askWindow(front) and front.window == element then return front end
+    end
+  end)
 end
 ops.focus = ops.bring
+
+local function appNames(app)
+  local path = app:path() or ""
+  local info = hs.application.infoForBundlePath(path) or {}
+  return { app:name(), string.match(path, "([^/]+)/*$"), info.CFBundleName, info.CFBundleDisplayName, info.CFBundleExecutable }
+end
+
+local function bareName(name)
+  return (string.gsub(string.gsub(string.lower(name), "/+$", ""), "%.app$", ""))
+end
+
+local function isNamed(app, wanted)
+  if string.find(wanted, "/", 1, true) then
+    local path = hs.fs.pathToAbsolute(wanted)
+    return path ~= nil and path == hs.fs.pathToAbsolute(app:path() or "")
+  end
+  for _, name in pairs(appNames(app)) do
+    if bareName(name) == bareName(wanted) then return true end
+  end
+  return false
+end
 
 function ops.launch(req)
   local s = session(req)
@@ -938,16 +1136,28 @@ function ops.launch(req)
     args[#args + 1] = "--args"
     for _, a in ipairs(req.args) do args[#args + 1] = tostring(a) end
   end
-  hs.task.new("/usr/bin/open", nil, args):start()
-  focusMayMove()
-  return {}
+  return bringing(s, req.app, function(job)
+    local exit, complaint
+    job.task = hs.task.new("/usr/bin/open", function(code, _, err) exit, complaint = code, err end, args)
+    job.task:start()
+    local known = {}
+    return function(front)
+      if exit and exit ~= 0 then error(req.app .. " could not be opened: " .. string.gsub(complaint, "%s+$", "")) end
+      if not exit or not front then return nil end
+      if known[front.pid] == nil then known[front.pid] = isNamed(front.app, req.app) end
+      return known[front.pid] and front or nil
+    end
+  end)
 end
 ops.spawn = ops.launch
 
 function ops.result(req)
   local j = jobs[req.job]
   if not j then error("no job " .. tostring(req.job)) end
-  if j.typist and not j.result and not stillTyping(j) then typingStopped(j, j.ended) end
+  if j.driver and not j.result and not stillDriven(j) then
+    local count = typedCount(j)
+    error("the " .. j.what .. " stopped: " .. j.ended .. (count and "; " .. count or ""))
+  end
   j.polled = now()
   if not j.result then return { pending = req.job } end
   jobs[req.job] = nil
@@ -957,8 +1167,9 @@ function ops.result(req)
 end
 
 function ops.cancel(req)
+  local job = jobs[req.job]
   dropJob(req.job or "", "its client gave up")
-  return {}
+  return { count = job and typedCount(job) }
 end
 
 function ops.doctor()
@@ -1004,7 +1215,7 @@ function M.call(body)
     return op(req)
   end)
   if not ok then
-    return encode({ ok = false, error = (tostring(reply):gsub("^.-:%d+: ", "")) })
+    return encode({ ok = false, error = plainError(reply) })
   end
   reply = reply or {}
   reply.ok = true
@@ -1020,6 +1231,7 @@ end
 
 function M.stop()
   if guardTimer then guardTimer:stop() guardTimer = nil end
+  stopSettling()
   if watcher then watcher:stop() watcher = nil end
   for id in pairs(sessions) do endSession(id) end
   closeOverlay()
