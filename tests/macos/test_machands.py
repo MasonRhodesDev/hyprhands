@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -141,6 +142,20 @@ class MacTest(unittest.TestCase):
     def assertRefused(self, reply):
         self.assertFalse(reply["ok"], reply)
         self.assertIn("refused: ", reply["error"])
+
+
+STAND_IN_FOR_HS = """#!%s
+import json, re, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+request = json.loads(re.search(r"Machands\\.call\\(\\[(=*)\\[(.*)\\]\\1\\]\\)", sys.argv[-1], re.S).group(2))
+with open(%r, "a") as log:
+    log.write(request["op"] + " " + request.get("text", "") + "\\n")
+replies = {
+    "hello": {"session": "s", "monitor": {}}, "type": {"pending": "j"}, "result": {"pending": "j"},
+    "cancel": {"count": "typed 1 of 3 characters"},
+}
+print(json.dumps(dict({"ok": True}, **replies.get(request["op"], {}))))
+"""
 
 
 def frames(*requests):
@@ -954,6 +969,27 @@ class TargetTest(MacTest):
                     self.mac.advance(7)
                     self.assertTrue(self.type(session, "x" * 40)["ok"] or appears > waits + 2)
 
+    def test_an_older_window_of_hammerspoon_never_stands_in_for_a_late_helper(self):
+        for helper, document, noted in (
+            (0.3, "tab", True), (1.5, "tab", True), (60, "tab", True), (0.3, "window", False), (1.5, "window", False),
+        ):
+            for behind in (False, True):
+                with self.subTest(helper=helper, document=document, behind=behind):
+                    session = self.running_app(behind)
+                    self.mac.set("olderOwnWindows", [[1440, 900], [44, 44], [1, 900]])
+                    self.mac.set("helperAfter", helper)
+                    self.opens(0.3, document=document, behind=behind)
+                    started = self.mac.clock()
+                    reply = self.open(session, url="/tmp/b.txt")
+                    self.assertTrue(reply["ok"], reply)
+                    self.assertEqual("note" in reply, noted, reply)
+                    self.assertLess(self.mac.clock() - started, 5)
+                    before = len(self.mac.posted())
+                    text = self.type(session, "x" * 40)
+                    self.assertEqual(text["ok"], not noted, text)
+                    self.assertEqual(len(self.windows_since(before)), 0 if noted else 40)
+                    self.assertNotIn(1, self.windows_since(before))
+
     def test_a_document_that_was_open_in_another_window_gets_the_text(self):
         session = self.running_app()
         self.opens(0.3, document="raised")
@@ -1187,14 +1223,70 @@ class TargetTest(MacTest):
                 self.assertRefused(reply)
                 self.assertEqual({e["pid"] for e in self.mac.posted()[before:]}, {old})
 
-    def test_ctrl_c_prints_the_count(self):
-        def interrupt():
-            raise KeyboardInterrupt
+    def test_ctrl_c_prints_the_count_and_ends_by_sigint(self):
+        read_end, write_end = os.pipe()
+        self.mac.at_time.append((self.mac.clock() + 1, lambda: os.kill(os.getpid(), signal.SIGINT)))
+        child = os.fork()
+        if child == 0:
+            try:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+                sys.stderr = os.fdopen(write_end, "w")
+                machands.main(["type", "x" * 1000])
+            finally:
+                os._exit(99)
+        self.mac.at_time.clear()
+        os.close(write_end)
+        with os.fdopen(read_end) as stderr:
+            printed = stderr.read()
+        _, status = os.waitpid(child, 0)
+        self.assertTrue(os.WIFSIGNALED(status), status)
+        self.assertEqual(os.WTERMSIG(status), signal.SIGINT)
+        received = self.received()
+        self.assertGreater(received, 0)
+        self.assertEqual(printed, "machands: interrupted; typed %d of 1000 characters\n" % received)
+        self.mac.advance(5)
+        self.assertEqual(self.received(), received)
 
-        self.mac.at_time.append((self.mac.clock() + 1, interrupt))
-        with self.assertRaises(SystemExit) as stopped:
-            machands.main(["type", "x" * 1000])
-        self.assertIn("interrupted; typed %d of 1000 characters" % self.received(), str(stopped.exception))
+    def test_ctrl_c_ends_a_bash_loop_before_its_second_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log, stand_in = Path(folder, "log"), Path(folder, "hs")
+            log.touch()
+            stand_in.write_text(STAND_IN_FOR_HS % (sys.executable, str(log)))
+            stand_in.chmod(0o755)
+            env = dict(os.environ, MACHANDS_HS=str(stand_in), PYTHONDONTWRITEBYTECODE="1")
+            loop = 'for text in one two three; do "%s" "%s" type $text; done' % (sys.executable, MACOS / "machands")
+            child, terminal = pty.fork()
+            if child == 0:
+                try:
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)
+                    os.execvpe("bash", ["bash", "-c", loop], env)
+                finally:
+                    os._exit(99)
+            self.addCleanup(os.close, terminal)
+            deadline = time.monotonic() + 20
+            while "result" not in log.read_text() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.write(terminal, b"\x03")
+            printed = b""
+            while time.monotonic() < deadline and "type two" not in log.read_text():
+                if not select.select([terminal], [], [], 0.05)[0]:
+                    continue
+                try:
+                    chunk = os.read(terminal, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                printed += chunk
+            else:
+                os.killpg(child, signal.SIGKILL)
+            _, status = os.waitpid(child, 0)
+            requests = log.read_text().split("\n")
+        self.assertEqual([r for r in requests if r.startswith("type")], ["type one"])
+        self.assertIn("cancel ", requests)
+        self.assertIn(b"machands: interrupted; typed 1 of 3 characters", printed)
+        self.assertTrue(os.WIFSIGNALED(status), status)
+        self.assertEqual(os.WTERMSIG(status), signal.SIGINT)
 
     def test_the_client_adds_the_count_to_its_own_stop(self):
         self.mac.set("lag", 0.1)

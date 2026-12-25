@@ -36,6 +36,7 @@ local OPEN_LIMIT = 20
 local WINDOWLESS_AFTER = 3
 local NEW_WINDOW_LIMIT = 2
 local COUNTER_SETTLE = 0.05
+local HELPER_HEIGHTS = 100
 local ASK_SHARE = 3
 local CLIENT_GONE = 3
 local MAX_CLICKS = 3
@@ -54,6 +55,7 @@ local refBase = 0
 local treeBases = {}
 local jobs = {}
 local typing = nil
+local helperHeight = 0
 local opening = nil
 local target = nil
 local targetUnknown = nil
@@ -1153,23 +1155,30 @@ function ops.bring(req)
 end
 ops.focus = ops.bring
 
-local function newestOwnWindow()
-  local newest = nil
+local function helperNumber(height)
   for _, w in ipairs(hs.window.list(true)) do
-    if w.kCGWindowOwnerPID == hs.processInfo.processID then newest = math.max(newest or 0, w.kCGWindowNumber) end
+    local size = w.kCGWindowBounds or {}
+    if w.kCGWindowOwnerPID == hs.processInfo.processID and size.Width == 1 and size.Height == height then
+      return w.kCGWindowNumber
+    end
   end
-  return newest
 end
 
 local function windowCounter(s, job)
-  local canvas = hs.canvas.new({ x = 0, y = 0, w = 1, h = 1 }):show()
-  local newest = nil
-  job.timer = hs.timer.doAfter(COUNTER_SETTLE, function()
-    newest = newestOwnWindow()
-    canvas:delete()
-  end)
-  pause(s, job, COUNTER_SETTLE * 2)
-  return newest or math.huge
+  helperHeight = helperHeight % HELPER_HEIGHTS + 1
+  local height, deadline, counter = helperHeight, now() + NEW_WINDOW_LIMIT, nil
+  local canvas = hs.canvas.new({ x = 0, y = 0, w = 1, h = height }):show()
+  local function look()
+    counter = helperNumber(height)
+    if counter or now() > deadline then
+      canvas:delete()
+    else
+      job.timer = hs.timer.doAfter(COUNTER_SETTLE, look)
+    end
+  end
+  job.timer = hs.timer.doAfter(COUNTER_SETTLE, look)
+  while not counter and now() < deadline + COUNTER_SETTLE do pause(s, job, COUNTER_SETTLE) end
+  return counter or math.huge
 end
 
 local function openedSince(counter, before)

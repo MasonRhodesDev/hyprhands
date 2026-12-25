@@ -306,8 +306,10 @@ local function newCanvas(frame)
   local canvas = {}
   if frame.w == 1 then
     front.windows = front.windows + 1
-    local marker = { kCGWindowOwnerPID = 4242, kCGWindowNumber = front.windows }
-    after(0.01, function() if not rawget(canvas, "gone") then markers[canvas] = marker end end)
+    local marker = {
+      kCGWindowOwnerPID = 4242, kCGWindowNumber = front.windows, kCGWindowBounds = { X = 0, Y = 0, Width = frame.w, Height = frame.h },
+    }
+    after(mac.helperAfter or 0.01, function() if not rawget(canvas, "gone") then markers[canvas] = marker end end)
     function canvas:show() return self end
   end
   if frame.w == 1440 then frames[canvas] = true end
@@ -409,6 +411,11 @@ hs = {
       if not select(2, coroutine.running()) then return { false } end
       local out = {}
       for _, marker in pairs(markers) do out[#out + 1] = marker end
+      for _, size in ipairs(mac.olderOwnWindows or {}) do
+        out[#out + 1] = {
+          kCGWindowOwnerPID = 4242, kCGWindowNumber = 0, kCGWindowBounds = { X = 0, Y = 0, Width = size[1], Height = size[2] },
+        }
+      end
       return out
     end,
     focusedWindow = function() return nil end,
