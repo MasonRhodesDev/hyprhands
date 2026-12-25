@@ -34,6 +34,8 @@ local BUSY_GAP = 0.25
 local OPEN_GAP = 0.05
 local OPEN_LIMIT = 20
 local WINDOWLESS_AFTER = 3
+local NEW_WINDOW_LIMIT = 2
+local COUNTER_SETTLE = 0.05
 local ASK_SHARE = 3
 local CLIENT_GONE = 3
 local MAX_CLICKS = 3
@@ -623,11 +625,15 @@ local function settle(last, deadline)
   end
 end
 
+local function settleSoon()
+  stopSettling()
+  settleTimer = hs.timer.doAfter(FOCUS_SETTLE, function() settle(nil, now() + ANSWER_LIMIT) end)
+end
+
 local function retarget()
   focusMayMove()
-  stopSettling()
   target, targetUnknown, settling = nil, nil, true
-  settleTimer = hs.timer.doAfter(FOCUS_SETTLE, function() settle(nil, now() + ANSWER_LIMIT) end)
+  settleSoon()
 end
 
 local function click(s, x, y, button, count)
@@ -775,7 +781,7 @@ local function answeringFront(s, job)
   if not (front and askWindow(front)) then return nil end
   inTargetWindow(s, job, front)
   local el, err = front.root:attributeValue("AXFocusedUIElement")
-  if err and not ANSWERS_WITHOUT_VALUE[err] then return nil end
+  if err and err ~= NO_SUCH_ATTRIBUTE then return nil end
   if not el then return front end
   el:setTimeout(ANSWER_TIMEOUT)
   local subrole, unread = subroleOf(el)
@@ -1080,14 +1086,17 @@ function ops.type(req)
       error(string.format("text needs about %.0fs to type and the limit is %ds; send it in parts", seconds, TYPE_SECONDS))
     end
     refuseInput(s)
-    return startJob(counted(function() return typeText(s, job, text) end), job)
+    return startJob(counted(function()
+      local ok, result = pcall(typeText, s, job, text)
+      if ok then return result end
+      if settling then settleSoon() end
+      error(result, 0)
+    end), job)
   end)()
 end
 
-local function awaitFront(s, job, arrived)
-  loseTarget(job.awaits .. " did not come to the front")
-  opening = job
-  local seen, since = nil, nil
+local function awaitFront(s, job, wanted)
+  local seen, since, unchanged = nil, nil, nil
   while true do
     pause(s, job, OPEN_GAP)
     local current = frontApp()
@@ -1095,8 +1104,17 @@ local function awaitFront(s, job, arrived)
       error(string.format("%s did not come to the front with a window within %ds, and %s is in front",
         job.awaits, OPEN_LIMIT, current and current.name or "no app"))
     end
-    local front = arrived(current)
+    local front = wanted.app(current)
     if front and not (askWindow(front) and front.holder == front.pid) then front = nil end
+    if front and wanted.window and not wanted.window(front) then
+      front, unchanged = nil, unchanged or now()
+      if now() - unchanged > NEW_WINDOW_LIMIT then
+        local missing = string.format("%s showed no new window within %ds", job.awaits, NEW_WINDOW_LIMIT)
+        loseTarget(missing)
+        focusMayMove()
+        return { note = missing .. "; it may be a new tab or still loading, so look at the screen and click where the text should go" }
+      end
+    end
     if not (front and seen and sameWindow(front, seen)) then
       seen, since = front, now()
     elseif front.window or now() - since > WINDOWLESS_AFTER then
@@ -1111,7 +1129,11 @@ end
 
 local function bringing(s, what, start)
   local job = { what = "wait for " .. what, awaits = what, driver = s }
-  return startJob(function() return awaitFront(s, job, start(job)) end, job)
+  return startJob(function()
+    loseTarget(what .. " did not come to the front")
+    opening = job
+    return awaitFront(s, job, start(job))
+  end, job)
 end
 
 function ops.bring(req)
@@ -1123,12 +1145,34 @@ function ops.bring(req)
   return bringing(s, "the window of " .. app:name(), function()
     w:focus()
     agentCursor = hs.mouse.absolutePosition()
-    return function(front)
-      if front and front.pid == app:pid() and askWindow(front) and front.window == element then return front end
-    end
+    return { app = function(front)
+      if not (front and front.pid == app:pid() and askWindow(front)) then return nil end
+      return (front.window == nil or front.window == element) and front or nil
+    end }
   end)
 end
 ops.focus = ops.bring
+
+local function windowCounter(s, job)
+  local canvas = hs.canvas.new({ x = 0, y = 0, w = 1, h = 1 }):show()
+  local ok, err = pcall(pause, s, job, COUNTER_SETTLE)
+  local newest = nil
+  for _, w in ipairs(ok and hs.window.list(true) or {}) do
+    if w.kCGWindowOwnerPID == hs.processInfo.processID then newest = math.max(newest or 0, w.kCGWindowNumber) end
+  end
+  canvas:delete()
+  if not ok then error(err, 0) end
+  return newest or math.huge
+end
+
+local function openedSince(counter, before)
+  return function(front)
+    if not front.window then return false end
+    if before and before.window and before.pid == front.pid and before.window ~= front.window then return true end
+    local w = front.window:asHSWindow()
+    return w ~= nil and (w:id() or 0) > counter
+  end
+end
 
 local function bareName(name)
   return (string.gsub(string.gsub(string.lower(name), "/+$", ""), "%.app$", ""))
@@ -1157,16 +1201,21 @@ function ops.launch(req)
     for _, a in ipairs(req.args) do args[#args + 1] = tostring(a) end
   end
   return bringing(s, req.app, function(job)
-    local exit, complaint
+    local exit, complaint, isNew
+    if req.url then
+      local counter, before = windowCounter(s, job), frontApp()
+      isNew = openedSince(counter, before and askWindow(before) and before or nil)
+      refuseInput(s, job)
+    end
     job.task = hs.task.new("/usr/bin/open", function(code, _, err) exit, complaint = code, err end, args)
     job.task:start()
     local known = {}
-    return function(front)
+    return { window = isNew, app = function(front)
       if exit and exit ~= 0 then error(req.app .. " could not be opened: " .. string.gsub(complaint, "%s+$", "")) end
       if not exit or not front then return nil end
       if known[front.pid] == nil then known[front.pid] = isNamed(front.app, req.app) end
       return known[front.pid] and front or nil
-    end
+    end }
   end)
 end
 ops.spawn = ops.launch

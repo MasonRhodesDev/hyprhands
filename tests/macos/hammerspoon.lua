@@ -119,7 +119,7 @@ local newElement
 local function showWindow()
   front.windows = front.windows + 1
   front.window = newElement({ AXRole = "AXWindow" })
-  front.window.id = front.windows
+  front.window.number = front.windows
 end
 
 local function bringForward(name)
@@ -137,7 +137,7 @@ local function handleQueue()
   while #front.queue > 0 and mac.clock >= front.busyUntil do
     local event = table.remove(front.queue, 1)
     front.landed[#front.landed + 1] = {
-      key = event.key, text = event.text, secure = mac.secure, pid = front.pid, window = front.windows,
+      key = event.key, text = event.text, secure = mac.secure, pid = front.pid, window = front.window.number,
     }
     if mac.handling and movesFocus(event) then
       front.busyUntil = mac.clock + mac.handling
@@ -224,7 +224,7 @@ function eventMethods:setUnicodeString(text) self.text, self.flags = text, {} re
 function eventMethods:post()
   posted[#posted + 1] = {
     kind = self.kind, key = self.key, text = self.text, at = mac.clock, secure = mac.secure,
-    flags = sorted(self.flags), tag = self.props.eventSourceUserData, pid = front.pid, window = front.windows, panel = mac.panel,
+    flags = sorted(self.flags), tag = self.props.eventSourceUserData, pid = front.pid, window = front.window.number, panel = mac.panel,
     busy = mac.clock < front.busyUntil,
   }
   press(self)
@@ -257,6 +257,10 @@ function elementMethods:attributeValue(name)
   return self.attributes[name]
 end
 function elementMethods:setAttributeValue(name, value) self.attributes[name] = value return self end
+function elementMethods:asHSWindow()
+  local number = self.number
+  return number and { id = function() return number end }
+end
 function elementMethods:pid() return self.process or front.pid end
 function elementMethods:actionNames() return { "AXPress" } end
 function elementMethods:performAction() return self end
@@ -296,10 +300,18 @@ function app:pid() return front.pid end
 function app:focusedWindow() return nil end
 function app:mainWindow() return nil end
 
+local markers = {}
+
 local function newCanvas(frame)
   local canvas = {}
+  if frame.w == 1 then
+    front.windows = front.windows + 1
+    local marker = { kCGWindowOwnerPID = 4242, kCGWindowNumber = front.windows }
+    after(0.01, function() if not rawget(canvas, "gone") then markers[canvas] = marker end end)
+    function canvas:show() return self end
+  end
   if frame.w == 1440 then frames[canvas] = true end
-  function canvas:delete() frames[canvas] = nil end
+  function canvas:delete() frames[canvas], markers[canvas], canvas.gone = nil, nil, true end
   return setmetatable(canvas, {
     __index = function(_, name) if type(name) == "string" then return function() end end end,
   })
@@ -312,10 +324,24 @@ local function named(names)
 end
 
 local function openApp(finished)
-  after(0.05, function()
+  after(mac.opens.exitsAfter or 0.05, function()
     if mac.opens.fails then finished(1, "", mac.opens.fails .. "\n") else finished(0, "", "") end
   end)
   if mac.opens.fails or mac.opens.never then return end
+  if mac.opens.document then
+    if mac.opens.behind then
+      after(mac.opens.after / 2, function()
+        bringForward("App")
+        front.window.number = 0
+      end)
+    end
+    after(mac.opens.after, function()
+      if mac.opens.document == "tab" then return end
+      showWindow()
+      if mac.opens.document == "raised" then front.window.number = 0 end
+    end)
+    return
+  end
   after(mac.opens.after, function()
     bringForward("App")
     if mac.opens.answersEarly then
@@ -333,14 +359,15 @@ end
 local namedWindow = newElement({ AXRole = "AXWindow" })
 
 local function showNamed()
-  front.windows, front.window = 77, namedWindow
+  front.window = namedWindow
+  namedWindow.number = 77
 end
 
 local keyMap = named("return tab escape delete space a b c h cmd alt ctrl shift fn")
 
 hs = {
   json = json,
-  processInfo = { version = "stub" },
+  processInfo = { version = "stub", processID = 4242 },
   accessibilityState = function() return true end,
   screenRecordingState = function() return true end,
   caffeinate = { sessionProperties = function() return { CGSSessionScreenIsLocked = mac.locked } end },
@@ -378,6 +405,11 @@ hs = {
   task = { new = function(_, finished) return { start = function() openApp(finished) end } end },
   keycodes = { map = keyMap },
   window = {
+    list = function()
+      local out = {}
+      for _, marker in pairs(markers) do out[#out + 1] = marker end
+      return out
+    end,
     focusedWindow = function() return nil end,
     get = function(id)
       if id ~= 77 then return nil end
@@ -453,6 +485,9 @@ function commands.stall(seconds)
 end
 function commands.focused_element(present) appElement.attributes.AXFocusedUIElement = present and field or nil end
 function commands.tap_off() for _, tap in ipairs(taps) do tap:stop() end end
+function commands.unnamed_element(err)
+  appElement.attributes.AXFocusedUIElement, appElement.errors.AXFocusedUIElement = nil, err
+end
 function commands.subrole(value, err)
   field.attributes.AXSubrole = value
   field.errors.AXSubrole = err

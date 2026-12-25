@@ -164,7 +164,8 @@ Then:
 
 ```
 machands shot | click X Y | type TEXT | key cmd+space | scroll N | tree | press ID | state
-machands open APP [URL]           returns once a window of APP is in front
+machands open APP [URL]           returns once a window of APP is in front, and says so if URL
+                                  brought no new window
 machands serve                    the hyprhands framed protocol on stdio, for jev over ssh
 machands mcp                      an MCP server on stdio (screenshot, click, type_text, key,
                                   scroll, tree, press, state, open_app)
@@ -196,13 +197,17 @@ a field that macOS marks as a password field, or one whose mark it cannot read, 
 Touch ID prompt is always the owner's.
 
 Text goes only to its target window. `open` returns once a window of the app is in front and has the
-focus, and that window becomes the target. If that takes more than 20 seconds, or the owner uses the
-Mac meanwhile, `open` fails and the next text is refused. All other input is refused while an app is
+focus, and that window becomes the target. If that takes more than 20 seconds, if the owner uses the
+Mac meanwhile, or if the app starts on a password field, `open` fails and the next text is refused.
+With a URL or a file, `open` waits up to 2 seconds for a window that was not in front before. If none
+comes, the page may be in a new tab, in the old window, or still loading. `open` then succeeds with a
+note, and text is refused until you look at the screen and click where it should go. All other input is refused while an app is
 being opened. After a click, a key, a press or a focus change by machands, the target is the window
 that is in front once the app has answered. `type` has no option for the target. It refuses the text
 if another window has the focus, also when the owner switched on purpose, and it never brings the
-target back. Click the window or `open` its app again, then send the text. If machands has not opened, clicked or
-pressed anything since it was loaded, the target is the window in front when the text starts.
+target back. Click the window or `open` its app again, then send the text. The first text after machands was
+loaded goes to the window in front, if machands has not opened, clicked or pressed anything before,
+and that window is the target from then on.
 
 Before every character, typing checks all of the above and that the target's app is in front. At every
 second character it also asks for that app's focused window and for the app that holds the keyboard,
@@ -211,7 +216,8 @@ which take the keyboard while another app stays in front. An app that is busy do
 then. If no answer comes within 3 seconds, typing stops. After
 a Return, a tab, a key, a click, or an opened app it first waits 0.2 seconds so that focus can move,
 and asks for the focused element until the app has answered twice. If that is a password field, typing
-stops. Every refusal and every stop says `typed N of M characters`.
+stops. Every refusal and every stop says `typed N of M characters`, unless
+Hammerspoon itself reloads or quits in the middle of the text.
 
 What this does not catch:
 
@@ -223,8 +229,10 @@ What this does not catch:
   two characters in it before secure input stopped the text.
 - A window that opens late, about 0.25 seconds or more after a key, a click or a press by machands. The
   next text is refused, because the target is still the window that was in front before. Click the new
-  window, or `open` its app, which takes the app's window in front. An app that first shows a splash
-  window needs a second `open` as well.
+  window, or `open` its app without a URL, which takes the app's window in front. A Return inside a text
+  that opens a new window stops the text there for the same reason.
+- An app that first shows a splash window, a start window or its old windows and then the right one. If
+  it was not running, `open` takes the first window. The text goes there until the other one comes.
 - A key that machands presses after the owner switched windows. Only text is held back, so the key goes
   to the owner's window, and that window is the target from then on. Clicks do the same.
 - After a click or a key, an app that comes to the front only after the old one has answered twice.
