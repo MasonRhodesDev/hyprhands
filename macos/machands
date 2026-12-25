@@ -25,9 +25,11 @@ import base64
 import json
 import os
 import select
+import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 HS_CANDIDATES = [
@@ -82,14 +84,22 @@ def raw_call(req):
     return json.loads(text)
 
 
+terminal_closed = threading.Event()
+
+
+def watch_terminal():
+    if signal.getsignal(signal.SIGHUP) == signal.SIG_DFL:
+        signal.signal(signal.SIGHUP, lambda *_: terminal_closed.set())
+
+
 def hung_up(stream):
     poller = select.poll()
     poller.register(stream, select.POLLOUT)
-    gone = select.POLLHUP | select.POLLERR | select.POLLNVAL
+    gone = select.POLLHUP | select.POLLERR
     return any(event & gone for _, event in poller.poll(0))
 
 
-def finish_job(op, job, listener):
+def finish_job(op, job, listeners):
     deadline = time.monotonic() + JOB_TIMEOUT
     pending = True
     try:
@@ -101,7 +111,7 @@ def finish_job(op, job, listener):
                 return reply
             if time.monotonic() > deadline:
                 raise HandsError("the " + op + " job did not finish in time")
-            if listener and hung_up(listener):
+            if terminal_closed.is_set() or any(hung_up(stream) for stream in listeners if stream):
                 raise HandsError("the client went away during " + op)
     finally:
         if pending:
@@ -115,18 +125,18 @@ def cancel_job(job):
         pass
 
 
-def call(req, listener=None):
+def call(req, listeners=()):
     reply = raw_call(req)
     if reply.get("ok") and "pending" in reply:
-        reply = finish_job(req["op"], reply["pending"], listener)
+        reply = finish_job(req["op"], reply["pending"], listeners)
     if not reply.pop("ok", False):
         raise HandsError(reply.get("error", "unknown error"))
     return reply
 
 
 class Session:
-    def __init__(self, client, monitor=None, quiet=False, listener=None):
-        self.client, self.monitor, self.quiet, self.listener = client, monitor, quiet, listener
+    def __init__(self, client, monitor=None, quiet=False, listeners=()):
+        self.client, self.monitor, self.quiet, self.listeners = client, monitor, quiet, listeners
         self.start()
 
     def start(self, takeover=None):
@@ -137,7 +147,7 @@ class Session:
 
     def __call__(self, op, **args):
         try:
-            return call(dict(args, op=op, session=self.id), self.listener)
+            return call(dict(args, op=op, session=self.id), self.listeners)
         except HandsError as e:
             if str(e).startswith("idle session "):
                 self.start()
@@ -145,7 +155,7 @@ class Session:
                 self.start(takeover="Hammerspoon lost this session, and may have lost an owner takeover with it")
             else:
                 raise
-        return call(dict(args, op=op, session=self.id), self.listener)
+        return call(dict(args, op=op, session=self.id), self.listeners)
 
     def close(self):
         try:
@@ -270,11 +280,11 @@ def serve(monitor):
                 op = req.get("op", "")
                 if op == "hello":
                     if session is None:
-                        session = Session(req.get("client") or "jev", req.get("monitor") or monitor, listener=stdout)
+                        session = Session(req.get("client") or "jev", req.get("monitor") or monitor, listeners=(stdout,))
                     write_frame(stdout, dict(session.hello, ok=True))
                     continue
                 if session is None:
-                    session = Session("jev", monitor, listener=stdout)
+                    session = Session("jev", monitor, listeners=(stdout,))
                 args = {k: v for k, v in req.items() if k not in ("op", "session", "path")}
                 if op == "screenshot":
                     args.setdefault("format", "jpeg")
@@ -355,7 +365,7 @@ TOOLS = [
 
 
 def run_tool(name, args):
-    with Session("mcp", listener=sys.stdout) as s:
+    with Session("mcp", listeners=(sys.stdout,)) as s:
         if name == "screenshot":
             reply = s("screenshot", format="jpeg", logical=not args.get("native"))
             data = read_and_remove(reply["path"])
@@ -491,7 +501,9 @@ def main(argv=None):
         if a.cmd == "doctor":
             print(json.dumps(call({"op": "doctor"}), indent=2))
             return
-        with Session("machands " + a.cmd, quiet=a.cmd in ("doctor", "state", "windows", "focused")) as s:
+        watch_terminal()
+        quiet = a.cmd in ("doctor", "state", "windows", "focused")
+        with Session("machands " + a.cmd, quiet=quiet, listeners=(sys.stdout, sys.stderr)) as s:
             if a.cmd == "shot":
                 fmt = "png" if a.png else "jpeg"
                 ext = "png" if a.png else "jpg"

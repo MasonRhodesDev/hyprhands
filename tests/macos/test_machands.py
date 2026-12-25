@@ -3,10 +3,13 @@ import importlib.util
 import io
 import json
 import os
+import pty
 import select
+import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -348,6 +351,21 @@ class TypingTest(MacTest):
         self.assertEqual(self.mac.typed(), "")
 
 
+    def test_a_text_is_typed_whole_or_refused_at_the_speed_of_a_real_mac(self):
+        self.mac.set("lag", 0.005)
+        for length in (2900, 3000, 3100, 3900, 4500, 4800):
+            with self.subTest(length):
+                before = len(self.mac.posted())
+                with machands.Session("cli") as session:
+                    try:
+                        session("type", text="x" * length)
+                    except machands.HandsError as e:
+                        self.assertIn("send it in parts", str(e))
+                        self.assertGreater(length, 3000)
+                        length = 0
+                self.assertEqual(len(self.mac.typed(since=before)), length)
+
+
 class OrphanTypingTest(MacTest):
     def test_typing_ends_with_its_session(self):
         session = self.hello()
@@ -395,6 +413,7 @@ class OrphanTypingTest(MacTest):
         self.mac.advance(10)
         self.assertRegex(self.mac.typed(), "^A+B{50}$")
 
+    @mock.patch.object(machands, "JOB_TIMEOUT", 10)
     def test_a_client_that_times_out_stops_the_typing_before_it_says_bye(self):
         self.mac.set("lag", 0.1)
         with machands.Session("cli") as session:
@@ -416,6 +435,7 @@ class ServeTest(MacTest):
             out = out[4 + n:]
         return replies
 
+    @mock.patch.object(machands, "JOB_TIMEOUT", 10)
     def test_a_timeout_ends_the_typing_and_the_retry_is_whole(self):
         self.mac.set("lag", 0.1)
         sent = []
@@ -484,8 +504,17 @@ class MacPoll:
             self.real.register(stream, mask)
 
     def poll(self, timeout):
-        gone = select.POLLHUP | select.POLLERR | select.POLLNVAL
-        return [(fd, select.POLLHUP if event & gone else event) for fd, event in self.real.poll(timeout)]
+        gone = select.POLLHUP | select.POLLERR
+        events = {fd: select.POLLHUP if event & gone else event for fd, event in self.real.poll(timeout)}
+        null = os.stat(os.devnull).st_rdev
+        return [(fd, select.POLLNVAL if os.fstat(fd).st_rdev == null else event) for fd, event in events.items()]
+
+
+def type_directly(text):
+    try:
+        machands.main(["type", text])
+    except SystemExit:
+        pass
 
 
 class ListenerTest(MacTest):
@@ -494,6 +523,7 @@ class ListenerTest(MacTest):
         "mcp": lambda text: (machands.mcp, json.dumps({
             "id": 1, "method": "tools/call", "params": {"name": "type_text", "arguments": {"text": text}},
         }).encode() + b"\n"),
+        "type": lambda text: (lambda: type_directly(text), b""),
     }
 
     def each_server(self, check):
@@ -536,7 +566,7 @@ class ListenerTest(MacTest):
 
     def test_typing_ends_when_nobody_reads_the_replies(self):
         def check(start, full):
-            typed = self.while_typing(start, "A" * 4000, full, lambda: self.reader.close())
+            typed = self.while_typing(start, "A" * 3000, full, lambda: self.reader.close())
             self.assertGreater(len(typed), 0)
             self.assertLess(len(typed), 400)
 
@@ -548,6 +578,208 @@ class ListenerTest(MacTest):
             self.assertEqual(typed, "A" * 1000)
 
         self.each_server(check)
+
+
+class DirectCommandTest(MacTest):
+    TEXT = "A" * 1000
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        self.addCleanup(machands.terminal_closed.clear)
+
+    def type_to(self, stdout, stderr=None):
+        before = len(self.mac.posted())
+        with mock.patch.multiple(sys, stdout=stdout, stderr=stderr or sys.stderr):
+            type_directly(self.TEXT)
+        return self.mac.typed(since=before)
+
+    def test_a_file_a_device_a_terminal_and_a_closed_stdout_do_not_stop_the_typing(self):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        with tempfile.TemporaryFile("w") as file, open(os.devnull, "w") as null, os.fdopen(slave, "w") as terminal:
+            for name, stdout in (("file", file), ("null", null), ("terminal", terminal), ("closed", None)):
+                for system, poll in (("Linux", LINUX_POLL), ("macOS", MacPoll)):
+                    with self.subTest(stdout=name, poll=system):
+                        with mock.patch.object(machands.select, "poll", poll):
+                            self.assertEqual(self.type_to(stdout), self.TEXT)
+
+    def test_a_dropped_client_stops_the_typing_when_stdout_is_a_file(self):
+        read_end, write_end = os.pipe()
+        self.mac.at_time.append((self.mac.clock() + 1, lambda: os.close(read_end)))
+        with open(os.devnull, "w") as null, os.fdopen(write_end, "w") as stderr:
+            typed = self.type_to(null, stderr)
+        self.assertGreater(len(typed), 0)
+        self.assertLess(len(typed), 400)
+
+    def test_a_closed_terminal_stops_the_typing(self):
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        self.mac.at_time.append((self.mac.clock() + 1, self.hang_up))
+        with open(os.devnull, "w") as null:
+            typed = self.type_to(null)
+        self.assertGreater(len(typed), 0)
+        self.assertLess(len(typed), 400)
+
+    def hang_up(self):
+        self.assertNotEqual(signal.getsignal(signal.SIGHUP), signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGHUP)
+
+    def test_nohup_keeps_its_meaning(self):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.mac.at_time.append((self.mac.clock() + 1, lambda: os.kill(os.getpid(), signal.SIGHUP)))
+        with open(os.devnull, "w") as null:
+            self.assertEqual(self.type_to(null), self.TEXT)
+
+
+class SlowAppTest(MacTest):
+    SECRET = "x" * 40
+
+    def front(self):
+        return self.mac.do("front")
+
+    def landed(self, secure):
+        return "".join(e.get("text") or "" for e in self.front()["landed"] if e["secure"] == secure)
+
+    def stalling_app(self, seconds, password):
+        self.mac.reload()
+        self.mac.set("secure", False)
+        self.mac.set("handling", seconds)
+        self.mac.set("passwordNext", password)
+        self.mac.do("reset_front")
+        self.mac.advance(6)
+        return self.hello()
+
+    def test_no_character_reaches_a_password_field_of_an_app_that_stalls_after_the_key(self):
+        for stall in (0.1, 0.2, 0.3, 0.5, 1, 2.5):
+            for before, key in (("user\n", None), ("user\t", None), ("", "return"), ("", "tab")):
+                with self.subTest(stall=stall, before=before, key=key):
+                    session = self.stalling_app(stall, True)
+                    if key:
+                        self.assertTrue(self.send(session, "key", combo=key)["ok"])
+                    self.assertRefused(self.type(session, before + self.SECRET))
+                    self.mac.advance(5)
+                    self.assertEqual(self.landed(True), "")
+
+    def test_an_app_that_was_stalled_before_the_key_may_answer_before_it_handles_the_key(self):
+        for step in range(40):
+            stall = 0.2 + step * 0.01
+            with self.subTest(stall=stall):
+                session = self.stalling_app(0.1, True)
+                self.mac.do("stall", stall)
+                self.assertTrue(self.send(session, "key", combo="tab")["ok"])
+                self.assertRefused(self.type(session, self.SECRET))
+                self.mac.advance(5)
+                self.assertEqual(self.landed(True), "")
+
+    def test_no_character_reaches_a_password_field_of_an_app_that_was_just_opened(self):
+        for op in ("launch", "spawn"):
+            for appears, waits in ((0.1, 0), (0.1, 0.05), (0.5, 0.8)):
+                with self.subTest(op=op, appears=appears, waits=waits):
+                    session = self.stalling_app(0, False)
+                    self.mac.set("opens", {"after": appears, "stall": 1})
+                    self.assertTrue(self.send(session, op, app="App")["ok"])
+                    self.mac.advance(waits)
+                    self.assertRefused(self.type(session, self.SECRET))
+                    self.mac.advance(5)
+                    self.assertEqual(self.landed(True), "")
+
+    def test_two_answers_from_two_apps_are_not_enough(self):
+        for step in range(5):
+            appears = 0.205 + step * 0.005
+            with self.subTest(appears=appears):
+                session = self.stalling_app(0, False)
+                self.mac.set("opens", {"after": appears, "stall": 0.02, "answersEarly": True})
+                self.assertTrue(self.send(session, "launch", app="App")["ok"])
+                self.assertRefused(self.type(session, self.SECRET))
+                self.assertEqual(self.landed(True) + self.landed(False), "")
+
+    def test_the_guards_hold_after_the_last_answer(self):
+        for guard in ("secureAtRequest", "ownerAtRequest"):
+            with self.subTest(guard):
+                session = self.stalling_app(0, False)
+                self.mac.set(guard, 4)
+                self.assertTrue(self.send(session, "key", combo="tab")["ok"])
+                self.assertRefused(self.type(session, self.SECRET))
+                self.assertEqual(self.landed(True) + self.landed(False), "")
+                self.mac.set(guard, 0)
+
+    def test_text_with_many_waits_ends_with_a_count_before_the_client_gives_up(self):
+        self.mac.set("lag", 0.005)
+        for lines, width, stall in ((60, 20, 0.5), (40, 40, 0.5), (12, 40, 2.9)):
+            with self.subTest(lines=lines, width=width, stall=stall):
+                self.stalling_app(stall, False)
+                text = ("x" * width + "\n") * lines
+                before = len(self.mac.posted())
+                with self.assertRaises(machands.HandsError) as stopped:
+                    with machands.Session("cli") as session:
+                        session("type", text=text)
+                count = len(self.mac.typed(since=before))
+                self.assertGreater(count, 0)
+                self.assertIn("after %d of %d characters" % (count, len(text)), str(stopped.exception))
+                self.mac.advance(60)
+                self.assertEqual(len(self.mac.typed(since=before)), count)
+
+    def test_text_goes_on_whole_once_a_stalled_app_answers(self):
+        text = "user\n" + self.SECRET + "\t" + self.SECRET
+        for stall in (0.1, 0.5, 2):
+            with self.subTest(stall=stall):
+                session = self.stalling_app(stall, False)
+                self.assertEqual(self.type(session, text).get("typed"), len(text))
+                self.mac.advance(5)
+                self.assertEqual(self.landed(False), text.replace("\n", ""))
+
+    def test_typing_stops_with_a_count_when_the_app_never_answers(self):
+        def dead(session):
+            self.mac.set("handling", 600)
+
+        def without_accessibility(session):
+            self.mac.set("noAccessibility", True)
+
+        for app in (dead, without_accessibility):
+            with self.subTest(app.__name__):
+                session = self.stalling_app(0, False)
+                app(session)
+                started = self.mac.clock()
+                reply = self.type(session, "user\n" + self.SECRET)
+                self.assertFalse(reply["ok"])
+                self.assertIn("after 5 of 45 characters", reply["error"])
+                self.assertLess(self.mac.clock() - started, 4)
+                again = self.type(session, self.SECRET)
+                self.assertIn("after 0 of 40 characters", again["error"])
+                self.mac.advance(700)
+                self.assertNotIn("x", self.landed(False) + self.landed(True))
+
+    def test_waiting_for_the_app_blocks_hammerspoon_only_briefly(self):
+        session = self.stalling_app(1, False)
+        self.assertTrue(self.type(session, "user\n" + self.SECRET)["ok"])
+        self.assertGreater(self.front()["longestWait"], 0)
+        self.assertLessEqual(self.front()["longestWait"], 0.05)
+
+    def test_the_owner_stops_the_typing_while_the_app_is_stalled(self):
+        session = self.stalling_app(1, False)
+        job = self.send(session, "type", text="user\n" + self.SECRET)
+        self.mac.advance(0.6)
+        self.mac.do("owner", "keyDown")
+        self.assertRefused(self.finish(job))
+        self.mac.advance(5)
+        self.assertNotIn("x", self.landed(False))
+
+    def test_a_password_field_without_secure_input_is_refused_too(self):
+        session = self.stalling_app(0, False)
+        self.mac.do("subrole", "AXSecureTextField")
+        self.assertTrue(self.send(session, "key", combo="tab")["ok"])
+        self.assertRefused(self.type(session, self.SECRET))
+        self.assertNotIn("x", self.landed(False))
+
+    def test_an_app_that_answers_without_a_focused_element_gets_the_text(self):
+        session = self.stalling_app(0, False)
+        self.mac.do("focused_element", False)
+        self.assertTrue(self.type(session, "user\n" + self.SECRET)["ok"])
+
+    def test_plain_text_never_asks_the_app(self):
+        session = self.stalling_app(0, False)
+        self.assertTrue(self.type(session, "x" * 1000)["ok"])
+        self.assertEqual(self.front()["asked"], 0)
 
 
 class LatchTest(MacTest):

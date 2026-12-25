@@ -193,13 +193,24 @@ secure input is on, and while another text is still being typed. machands does n
 a field that macOS marks as a password field, or one whose mark it cannot read, so a password or
 Touch ID prompt is always the owner's.
 
-Typing checks all of this before every character, and waits 0.2 seconds after a Return, a tab, a
-key, or a click so that focus can move first. It stops when its session ends, when `machands` gives
-up on it, or about 3 seconds after the `machands` process dies. `serve` and `mcp` also stop it when
-the other end of their stdout closes. Over ssh, that happens when sshd notices that the connection is
-gone. `mcp` reads no message while a text is being typed, so a `notifications/cancelled` does not
-stop it. A text that needs more than about 24 seconds (4800 characters, less with
-line breaks) is refused before the first character, so send it in parts.
+Typing checks all of this before every character. After a Return, a tab, a key, a click, or an
+opened app it waits 0.2 seconds so that focus can move, and then asks the app in front for its
+focused element. An app that is still busy does not answer, so the next character waits until the
+app has answered twice. If the focused element is a password field, or the app does not answer
+within 3 seconds, typing stops. The error for a missing answer says how many characters were
+typed. An app that answers before it has moved the focus is not caught, for example a page that
+opens a password field a second later. Nor is an app that comes to the front only after the old
+one has answered twice, so after `open`, check that the app is in front before you type.
+
+Typing stops when its session ends, when `machands` gives up on it, or about 3 seconds after the
+`machands` process dies. It also stops when the other end of stdout closes. A direct command such
+as `machands type` watches stderr as well, and stops when its terminal closes. Over ssh, that
+happens when sshd notices that the connection is gone. Without a terminal it cannot notice this
+when both stdout and stderr go to a file or `/dev/null`. `mcp` reads no message while a text is
+being typed, so a `notifications/cancelled` does not stop it. A text that needs more than about 24
+seconds (3000 characters, less with line breaks) is refused before the first character, so send it
+in parts. An accepted text can still take longer when the app is slow after its line breaks.
+Typing then stops after 28 seconds, and the error says how many characters were typed.
 
 The macOS tests run on any machine with Lua 5.4 and Python 3, against a stub of Hammerspoon. `LUA`
 names the interpreter if it is not `lua5.4`:

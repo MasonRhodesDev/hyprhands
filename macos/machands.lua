@@ -22,9 +22,13 @@ local TOLERANCE = 64
 local COOLOFF = 5
 local CAPTURE_SETTLE = 0.06
 local TYPE_PACE = 0.003
-local TYPE_COST = 0.005
+local TYPE_COST = 0.008
 local TYPE_SECONDS = 24
+local TYPE_LIMIT = 28
 local FOCUS_SETTLE = 0.2
+local ANSWER_TIMEOUT = 0.05
+local ANSWER_GAP = 0.03
+local ANSWER_LIMIT = 3
 local CLIENT_GONE = 3
 local MAX_CLICKS = 3
 local JOB_TTL = 120
@@ -46,6 +50,7 @@ local watcher = nil
 local guardTimer = nil
 local cooloff = { since = 0, why = "" }
 local focusMovedAt = 0
+local focusMoving = false
 local agentCursor = { x = -1e6, y = -1e6 }
 local ownerMods = {}
 
@@ -544,6 +549,7 @@ end
 
 local function focusMayMove()
   focusMovedAt = now()
+  focusMoving = true
 end
 
 local function click(s, x, y, button, count)
@@ -605,6 +611,49 @@ local function typeChar(s, ch)
   post(d)
   post(u)
   if string.find(ch, "%c") then focusMayMove() end
+end
+
+local function typingStopped(job, why)
+  error(string.format("the typing stopped after %d of %d characters: %s", job.typed, job.length, why))
+end
+
+local function pause(s, job, delay)
+  hs.coroutineApplicationYield(delay)
+  if not stillTyping(job) then typingStopped(job, job.ended) end
+  if now() - job.started > TYPE_LIMIT then typingStopped(job, "it took longer than " .. TYPE_LIMIT .. "s") end
+  refuseInput(s, job)
+end
+
+local function answeringApp()
+  local app = hs.application.frontmostApplication()
+  local root = app and hs.axuielement.applicationElement(app)
+  if not root then return nil end
+  root:setTimeout(ANSWER_TIMEOUT)
+  local el, err = root:attributeValue("AXFocusedUIElement")
+  if err and err ~= NO_SUCH_ATTRIBUTE then return nil end
+  if not el then return app:pid() end
+  el:setTimeout(ANSWER_TIMEOUT)
+  local subrole, unread = subroleOf(el)
+  if subrole == PASSWORD_FIELD then error("refused: a password field has the keyboard, and it is the owner's") end
+  if unread then return nil end
+  return app:pid()
+end
+
+local function awaitFocus(s, job)
+  pause(s, job, math.max(TYPE_PACE, focusMovedAt + FOCUS_SETTLE - now()))
+  local deadline = now() + ANSWER_LIMIT
+  local answered = nil
+  while true do
+    local app = answeringApp()
+    if app and app == answered then break end
+    answered = app
+    if now() > deadline then
+      typingStopped(job, "the app in front did not answer for " .. ANSWER_LIMIT .. "s, so the focus is unknown")
+    end
+    pause(s, job, ANSWER_GAP)
+  end
+  pause(s, job, TYPE_PACE)
+  focusMoving = false
 end
 
 local function startJob(work, typist)
@@ -847,18 +896,18 @@ function ops.type(req)
   local length = utf8.len(text)
   if length == nil then error("text is not valid UTF-8") end
   local _, breaks = string.gsub(text, "%c", "")
-  local seconds = length * TYPE_COST + breaks * FOCUS_SETTLE
+  local seconds = length * TYPE_COST + breaks * (FOCUS_SETTLE + ANSWER_GAP)
   if seconds > TYPE_SECONDS then
     error(string.format("text needs about %.0fs to type and the limit is %ds; send it in parts", seconds, TYPE_SECONDS))
   end
   refuseInput(s)
   return startJob(function(job)
     typing = job
+    job.typed, job.length = 0, length
     for _, code in utf8.codes(text) do
-      hs.coroutineApplicationYield(math.max(TYPE_PACE, focusMovedAt + FOCUS_SETTLE - now()))
-      if not stillTyping(job) then error("the typing stopped: " .. job.ended) end
-      refuseInput(s, job)
+      if focusMoving then awaitFocus(s, job) else pause(s, job, TYPE_PACE) end
       typeChar(s, utf8.char(code))
+      job.typed = job.typed + 1
     end
     return { typed = length }
   end, s)
@@ -890,6 +939,7 @@ function ops.launch(req)
     for _, a in ipairs(req.args) do args[#args + 1] = tostring(a) end
   end
   hs.task.new("/usr/bin/open", nil, args):start()
+  focusMayMove()
   return {}
 end
 ops.spawn = ops.launch
@@ -897,7 +947,7 @@ ops.spawn = ops.launch
 function ops.result(req)
   local j = jobs[req.job]
   if not j then error("no job " .. tostring(req.job)) end
-  if j.typist and not j.result and not stillTyping(j) then error("the typing stopped: " .. j.ended) end
+  if j.typist and not j.result and not stillTyping(j) then typingStopped(j, j.ended) end
   j.polled = now()
   if not j.result then return { pending = req.job } end
   jobs[req.job] = nil
