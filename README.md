@@ -224,13 +224,17 @@ text, around each Return or tab in it, and at the end. A Return or tab that ends
 followed by a check. Otherwise all of the text is still
 sent, but `machands type` says `sent N characters, but could not confirm where they went` and ends with
 exit code 3. The MCP tool marks that answer as an error, and `serve` replies with `ok: false` and the
-count in `sent`. Look at the screen before you type again, because the text may be there already. Apps
-that name no focused text field, for example some terminals and games, always get this answer.
+count in `sent`. Look at the screen before you type again, because the text may be there already. An app
+that draws its own content, for example a game or a page with only a canvas, always gets this answer. So
+do a button, a list, a web field that is read-only, and a page with nothing focused. Terminal, kitty,
+Chromium and Electron apps name their text fields. If a list of suggestions takes the focus from the
+field, `type` succeeds if the field grew by at least the characters typed.
 
-An Electron app names its focused element only while its accessibility tree is on. If such an app names no
-text field, typing switches the tree on, as `tree` does, and waits up to 2 seconds per text for the
-field, which also covers a page that is still loading. For a text close to the length limit the wait is
-shorter, at least 1 second, so that the text can finish.
+Electron and Chromium name the focused element only while their accessibility tree is on. If the app names
+no text field, typing switches the tree on, as `tree` does, and it stays on, at least for the minute that
+was tested. In an Electron app typing then waits up to 2 seconds per text for the field, which also covers
+a page that is still loading. For a text close to the length limit that wait is shorter, at least 1 second,
+so that the text can finish. In any other app that names no element it waits up to 0.3 seconds.
 
 What this does not catch:
 
@@ -257,6 +261,7 @@ What this does not catch:
   second later.
 - Another text field that takes the focus between two Returns or tabs. The text is split over both, and
   `type` reports success.
+- A native text area that is read-only. It looks like a terminal, so `type` reports success.
 - Two agents at once. There is one target, so the last `open` or click sets it for both.
 
 Typing stops when its session ends, when `machands` gives up on it, or about 3 seconds after the

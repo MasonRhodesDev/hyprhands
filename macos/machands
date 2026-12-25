@@ -358,7 +358,7 @@ TOOLS = [
     },
     {
         "name": "type_text",
-        "description": "Type text into the window that open_app or your last click, key or press put in front. Refused when another window has the focus, and while macOS secure input is on (a password field). If it says that the text is for another window, click the window or call open_app again, then send the text. An error says how many characters were typed; the last ones may be in the other window, so look at the screen before you send the rest. If it says that the characters were sent but it could not confirm where they went, the app named no focused text field: the text may be there or lost, so look at the screen and do not send it again before you know. Some apps, for example terminals and games, always answer that way.",
+        "description": "Type text into the window that open_app or your last click, key or press put in front. Refused when another window has the focus, and while macOS secure input is on (a password field). If it says that the text is for another window, click the window or call open_app again, then send the text. An error says how many characters were typed; the last ones may be in the other window, so look at the screen before you send the rest. If it says that the characters were sent but it could not confirm where they went, the app named no focused text field: the text may be there or lost, so look at the screen and do not send it again before you know. Some apps, for example games, always answer that way.",
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
     },
     {
