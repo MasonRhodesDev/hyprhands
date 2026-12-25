@@ -219,6 +219,17 @@ and asks for the focused element until the app has answered twice. If that is a 
 stops. Every refusal and every stop says `typed N of M characters`, unless
 Hammerspoon itself reloads or quits in the middle of the text.
 
+`type` reports success only if the app names a focused element that takes text, at the start of the
+text, before and after each Return or tab in it, and at the end. Otherwise all of the text is still
+sent, but `machands type` says `sent N characters, but could not confirm where they went` and ends with
+exit code 3. The MCP tool marks that answer as an error, and `serve` replies with `ok: false` and the
+count in `sent`. Look at the screen before you type again, because the text may be there already. Apps
+that name no focused text field, for example some terminals and games, always get this answer.
+
+An Electron app names its focused element only while its accessibility tree is on. If such an app names no
+text field, typing switches the tree on, as `tree` does, and waits up to 2 seconds per text for the
+field, which also covers a page that is still loading.
+
 What this does not catch:
 
 - The last characters before the stop can reach whatever took the focus. Tests saw up to two in another

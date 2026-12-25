@@ -31,6 +31,7 @@ local ANSWER_GAP = 0.03
 local NO_ANSWER = "Messaging failed"
 local ANSWER_PROMPT = 0.01
 local ANSWER_LIMIT = 3
+local FIELD_LIMIT = 2
 local BUSY_GAP = 0.25
 local OPEN_GAP = 0.05
 local OPEN_LIMIT = 20
@@ -43,6 +44,8 @@ local CLIENT_GONE = 3
 local MAX_CLICKS = 3
 local JOB_TTL = 120
 local PASSWORD_FIELD = "AXSecureTextField"
+local TREE_SWITCH = "AXManualAccessibility"
+local TEXT_ROLES = { AXTextField = true, AXTextArea = true, AXComboBox = true, AXSearchField = true }
 local NO_SUCH_ATTRIBUTE = "Attribute is not supported by target"
 local ANSWERS_WITHOUT_VALUE = {
   [NO_SUCH_ATTRIBUTE] = true, ["Requested value does not exist"] = true,
@@ -393,6 +396,18 @@ local function isPasswordField(el)
   local subrole, err = subroleOf(el)
   if err then error("refused: whether that is a password field could not be read (" .. err .. ")") end
   return subrole == PASSWORD_FIELD
+end
+
+local function switchTreeOn(root)
+  pcall(root.setAttributeValue, root, TREE_SWITCH, true)
+end
+
+local function takesText(el)
+  local role, unread = el:attributeValue("AXRole")
+  if TEXT_ROLES[role] then return true end
+  if unread == NO_ANSWER then return false, unread end
+  local settable, untold = el:isAttributeSettable("AXSelectedTextRange")
+  return settable == true, untold
 end
 
 local function squash(text)
@@ -790,6 +805,64 @@ local function holdTarget(s, job)
   end
 end
 
+local function refusePasswordField()
+  error("refused: a password field has the keyboard, and it is the owner's")
+end
+
+local function keyboardRoot()
+  if target.holder == target.pid then return target.root end
+  local app = hs.application.applicationForPID(target.holder)
+  local root = app and hs.axuielement.applicationElement(app)
+  if root then root:setTimeout(ANSWER_TIMEOUT) end
+  return root
+end
+
+local function textFieldIn(root)
+  local el, err = root:attributeValue("AXFocusedUIElement")
+  if not el then return false, err end
+  el:setTimeout(ANSWER_TIMEOUT)
+  local subrole, unread = subroleOf(el)
+  if subrole == PASSWORD_FIELD then return false, PASSWORD_FIELD end
+  if unread then return false, unread end
+  return takesText(el)
+end
+
+local function awaitField(s, job)
+  local started, switched = now(), false
+  while true do
+    holdTarget(s, job)
+    local root = keyboardRoot()
+    if not root then return false end
+    local found, err = textFieldIn(root)
+    if err == PASSWORD_FIELD then refusePasswordField() end
+    if found then return true end
+    if err ~= NO_ANSWER then
+      local switch, unread = root:attributeValue(TREE_SWITCH)
+      if switch == nil and unread ~= NO_ANSWER then return false end
+      if switch ~= nil and not switched then
+        switchTreeOn(root)
+        switched = true
+      end
+    end
+    if now() - started > job.fieldWait then
+      job.fieldWait = 0
+      return false
+    end
+    pause(s, job, ANSWER_GAP)
+  end
+end
+
+local function stillInField(job)
+  local deadline = now() + ANSWER_LIMIT
+  while true do
+    local root = keyboardRoot()
+    if not root then return false end
+    local found, err = textFieldIn(root)
+    if err ~= NO_ANSWER or now() > deadline then return found end
+    rest(job, ANSWER_GAP)
+  end
+end
+
 local function answeringFront(s, job)
   local front = inTargetApp(s, job)
   if not (front and askWindow(front)) then return nil end
@@ -799,7 +872,7 @@ local function answeringFront(s, job)
   if not el then return front end
   el:setTimeout(ANSWER_TIMEOUT)
   local subrole, unread = subroleOf(el)
-  if subrole == PASSWORD_FIELD then error("refused: a password field has the keyboard, and it is the owner's") end
+  if subrole == PASSWORD_FIELD then refusePasswordField() end
   if unread then return nil end
   return front
 end
@@ -836,7 +909,7 @@ local function startJob(work, driven)
     local ok, result = pcall(work, job)
     if ok then
       result = result or {}
-      result.ok = true
+      if result.ok == nil then result.ok = true end
       job.result = result
     else
       job.result = { ok = false, error = plainError(result) }
@@ -925,9 +998,7 @@ function ops.tree(req)
   if not target then return { nodes = {}, capped = false } end
   local root = hs.axuielement.applicationElement(target)
   root:setTimeout(AX_TIMEOUT)
-  if root:attributeValue("AXManualAccessibility") ~= true then
-    pcall(root.setAttributeValue, root, "AXManualAccessibility", true)
-  end
+  if root:attributeValue(TREE_SWITCH) ~= true then switchTreeOn(root) end
   local result
   local job = startJob(function()
     walkTree(s, root, function(nodes, found, base, capped, seconds)
@@ -1062,20 +1133,47 @@ function ops.key(req)
   return {}
 end
 
+local function unconfirmed(job, app)
+  return string.format("sent %d characters, but could not confirm where they went, because %s named no focused text field at the start or at the end. "
+    .. "Look at the screen before you type again, because the text may be there already and would be typed twice", job.length, app)
+end
+
 local function typeText(s, job, text)
   typing = job
   stopSettling()
   if targetUnknown then
     error("refused: the window for the text is not known (" .. targetUnknown .. "); click the window or open its app, then send the text")
   end
+  local confirmed, asked = true, false
   for _, code in utf8.codes(text) do
-    if focusMoving then awaitFocus(s, job) else rest(job, TYPE_PACE) end
+    local ch = utf8.char(code)
+    if focusMoving then
+      awaitFocus(s, job)
+      asked = false
+    else
+      rest(job, TYPE_PACE)
+    end
+    if not asked then
+      confirmed = awaitField(s, job) and confirmed
+      asked = true
+      pause(s, job, TYPE_PACE)
+    elseif confirmed and string.find(ch, "%c") then
+      confirmed = stillInField(job)
+      pause(s, job, TYPE_PACE)
+    end
     holdTarget(s, job)
-    typeChar(s, utf8.char(code))
+    typeChar(s, ch)
     job.typed = job.typed + 1
   end
-  if focusMoving then retarget() end
-  return { typed = job.length }
+  local app = target and target.name
+  if focusMoving then
+    retarget()
+  elseif confirmed and job.length > 0 then
+    rest(job, TYPE_PACE)
+    confirmed = stillInField(job)
+  end
+  if confirmed then return { typed = job.length } end
+  return { ok = false, sent = job.length, error = unconfirmed(job, app) }
 end
 
 function ops.type(req)
@@ -1083,7 +1181,7 @@ function ops.type(req)
   if type(text) ~= "string" then error("text must be a string") end
   local length = utf8.len(text)
   if length == nil then error("text is not valid UTF-8") end
-  local job = { what = "typing", limit = TYPE_LIMIT, typed = 0, length = length, askAgain = 0 }
+  local job = { what = "typing", limit = TYPE_LIMIT, typed = 0, length = length, askAgain = 0, fieldWait = FIELD_LIMIT }
   local function counted(work)
     return function(...)
       local ok, result = pcall(work, ...)
@@ -1258,6 +1356,7 @@ function ops.result(req)
   j.polled = now()
   if not j.result then return { pending = req.job } end
   jobs[req.job] = nil
+  if j.result.sent then return j.result end
   if not j.result.ok then error(j.result.error) end
   j.result.ok = nil
   return j.result
@@ -1315,7 +1414,7 @@ function M.call(body)
     return encode({ ok = false, error = plainError(reply) })
   end
   reply = reply or {}
-  reply.ok = true
+  if reply.ok == nil then reply.ok = true end
   return encode(reply)
 end
 

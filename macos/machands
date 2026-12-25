@@ -8,7 +8,9 @@ Accessibility grants. Coordinates are logical points of the driven screen, origi
   machands move X Y
   machands type TEXT                   into the window that open, click, key or press put in front;
                                        refused if another has the focus: click the window or open
-                                       its app again, then send the text
+                                       its app again, then send the text. Exit code 3 means that all
+                                       of it was sent but no focused text field was named, so look at
+                                       the screen before you type again
   machands key COMBO                   e.g. cmd+space, return, cmd+shift+t
   machands scroll NOTCHES [--at X Y]   positive scrolls down
   machands tree [--all] [--json]       labelled controls of the front app, with ids
@@ -48,10 +50,17 @@ POLL = 0.03
 JOB_TIMEOUT = 30.0
 MAX_REQUEST = 16 << 20
 VERSION = "0.2.0"
+EXIT_UNCONFIRMED = 3
 
 
 class HandsError(RuntimeError):
     pass
+
+
+class Unconfirmed(HandsError):
+    def __init__(self, message, sent):
+        super().__init__(message)
+        self.sent = sent
 
 
 def hs_path():
@@ -151,6 +160,8 @@ def call(req, listeners=()):
     if reply.get("ok") and "pending" in reply:
         reply = finish_job(req["op"], reply["pending"], listeners)
     if not reply.pop("ok", False):
+        if "sent" in reply:
+            raise Unconfirmed(reply["error"], reply["sent"])
         raise HandsError(reply.get("error", "unknown error"))
     return reply
 
@@ -314,6 +325,8 @@ def serve(monitor):
                     write_frame(stdout, dict(reply, ok=True), blob)
                 else:
                     write_frame(stdout, dict(session(op, **args), ok=True))
+            except Unconfirmed as e:
+                write_frame(stdout, {"ok": False, "error": str(e), "sent": e.sent})
             except Exception as e:
                 write_frame(stdout, {"ok": False, "error": str(e) or type(e).__name__})
     finally:
@@ -345,7 +358,7 @@ TOOLS = [
     },
     {
         "name": "type_text",
-        "description": "Type text into the window that open_app or your last click, key or press put in front. Refused when another window has the focus, and while macOS secure input is on (a password field). If it says that the text is for another window, click the window or call open_app again, then send the text. An error says how many characters were typed; the last ones may be in the other window, so look at the screen before you send the rest.",
+        "description": "Type text into the window that open_app or your last click, key or press put in front. Refused when another window has the focus, and while macOS secure input is on (a password field). If it says that the text is for another window, click the window or call open_app again, then send the text. An error says how many characters were typed; the last ones may be in the other window, so look at the screen before you send the rest. If it says that the characters were sent but it could not confirm where they went, the app named no focused text field: the text may be there or lost, so look at the screen and do not send it again before you know. Some apps, for example terminals and games, always answer that way.",
         "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
     },
     {
@@ -457,7 +470,8 @@ def mcp():
                 content = run_tool(params.get("name", ""), params.get("arguments") or {})
                 send({"jsonrpc": "2.0", "id": mid, "result": {"content": content}})
             except Exception as e:
-                send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "error: %s" % e}], "isError": True}})
+                text = str(e) if isinstance(e, Unconfirmed) else "error: %s" % e
+                send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}], "isError": True}})
         else:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no method " + str(method)}})
 
@@ -559,6 +573,9 @@ def main(argv=None):
                 note = s("launch", app=a.app, url=a.url).get("note")
                 if note:
                     print(note)
+    except Unconfirmed as e:
+        print("machands: %s" % e, file=sys.stderr)
+        sys.exit(EXIT_UNCONFIRMED)
     except HandsError as e:
         sys.exit("machands: %s" % e)
     except KeyboardInterrupt as e:

@@ -50,7 +50,7 @@ class Mac:
         return reply.get("value")
 
     def reload(self):
-        self.do("load", str(MACOS / "machands.lua"))
+        self.do("load", os.environ.get("MACHANDS_LUA") or str(MACOS / "machands.lua"))
 
     def set(self, name, value):
         self.do("set", name, value)
@@ -709,7 +709,7 @@ class SlowAppTest(MacTest):
                 self.assertEqual(self.landed(True) + self.landed(False), "")
 
     def test_the_guards_hold_after_the_last_answer(self):
-        for guard, request in [(g, n) for g in ("secureAtRequest", "ownerAtRequest") for n in range(1, 9)]:
+        for guard, request in [(g, n) for g in ("secureAtRequest", "ownerAtRequest") for n in range(1, 13)]:
             with self.subTest(guard, request=request):
                 session = self.stalling_app(0, False)
                 self.mac.set(guard, request)
@@ -805,7 +805,9 @@ class SlowAppTest(MacTest):
     def test_an_app_that_answers_without_a_focused_element_gets_the_text(self):
         session = self.stalling_app(0, False)
         self.mac.do("focused_element", False)
-        self.assertTrue(self.type(session, "user\n" + self.SECRET)["ok"])
+        self.assertEqual(self.type(session, "user\n" + self.SECRET).get("sent"), 45)
+        self.mac.advance(1)
+        self.assertEqual(self.landed(False), "user" + self.SECRET)
 
     def test_plain_text_waits_for_a_stalled_app_and_arrives_whole(self):
         for stall, at in [(s, a) for s in (0.02, 0.5, 1, 2.8) for a in (0.5, 0.503)]:
@@ -853,6 +855,166 @@ class SlowAppTest(MacTest):
                 self.assertLess(self.mac.clock() - started, 24)
                 self.mac.set("answerTime", None)
                 self.mac.set("lag", 0)
+
+
+class FieldTest(MacTest):
+    TEXT = "x" * 40
+
+    def front(self):
+        return self.mac.do("front")
+
+    def landed(self):
+        return "".join(e.get("text") or "" for e in self.front()["landed"])
+
+    def fresh(self):
+        self.mac.reload()
+        self.mac.set("secure", False)
+        self.mac.do("page", None)
+        self.mac.do("role", "AXTextField", None)
+        self.mac.do("subrole", None, None)
+        self.mac.do("focused_element", True)
+        self.mac.do("reset_front")
+        self.mac.advance(6)
+        return self.hello()
+
+    def assertUnconfirmed(self, reply, sent):
+        self.assertFalse(reply["ok"], reply)
+        self.assertEqual(reply.get("sent"), sent, reply)
+        self.assertIn("sent %d characters, but could not confirm" % sent, reply["error"])
+        self.assertIn("Look at the screen before you type again", reply["error"])
+        self.assertNotIn("typed %d of" % sent, reply["error"])
+
+    def test_a_page_that_is_late_gets_the_whole_text_or_the_reply_is_no_success(self):
+        for late in (0, 0.3, 1, 1.8, 2.6, 3, 60):
+            for key in (None, "cmd+h"):
+                with self.subTest(late=late, key=key):
+                    session = self.fresh()
+                    self.mac.do("page", late, 0.1)
+                    if key:
+                        self.assertTrue(self.send(session, "key", combo=key)["ok"])
+                    before = len(self.landed())
+                    started = self.mac.clock()
+                    reply = self.type(session, self.TEXT)
+                    self.assertLess(self.mac.clock() - started, 3.2)
+                    self.mac.advance(1)
+                    if late < 2:
+                        self.assertEqual(reply.get("typed"), 40, reply)
+                        self.assertEqual(self.landed()[before:].count("x"), 40)
+                    else:
+                        self.assertUnconfirmed(reply, 40)
+
+    def test_a_page_that_becomes_ready_partway_is_no_success(self):
+        session = self.fresh()
+        self.mac.do("page", 2.6, 0)
+        self.assertUnconfirmed(self.type(session, "x" * 400), 400)
+        self.mac.advance(1)
+        self.assertGreater(len(self.landed()), 0)
+        self.assertLess(len(self.landed()), 400)
+
+    def test_a_page_that_goes_away_partway_is_no_success(self):
+        for text in ("x" * 400, "x" * 399 + "\n"):
+            with self.subTest(end=text[-1]):
+                session = self.fresh()
+                self.mac.do("page", 0, 0, 0.5)
+                self.assertUnconfirmed(self.type(session, text), 400)
+
+    def test_an_app_that_never_names_an_element_gets_the_text_without_a_wait(self):
+        for role in ("AXApplication", "AXGroup", None):
+            with self.subTest(role=role):
+                session = self.fresh()
+                self.mac.do("role", role, None)
+                self.mac.do("focused_element", role is not None)
+                started = self.mac.clock()
+                self.assertUnconfirmed(self.type(session, "ls\n" + self.TEXT), 43)
+                self.assertLess(self.mac.clock() - started, 1.5)
+                self.mac.advance(1)
+                self.assertEqual(self.landed(), "ls" + self.TEXT)
+                self.assertEqual(self.front()["switched"], 0)
+
+    def test_a_page_without_a_field_costs_one_wait_for_all_its_lines(self):
+        session = self.fresh()
+        self.mac.do("page", 600, 0)
+        started = self.mac.clock()
+        self.assertUnconfirmed(self.type(session, "xx\n" * 10), 30)
+        self.assertLess(self.mac.clock() - started, 2 + 10 * 0.4)
+
+    def test_an_unusual_element_that_takes_text_is_a_success(self):
+        for role, settable in (("AXWebArea", "AXSelectedTextRange"), ("AXGroup", "AXSelectedTextRange"), ("AXTextArea", None)):
+            with self.subTest(role=role):
+                session = self.fresh()
+                self.mac.do("role", role, settable)
+                self.assertEqual(self.type(session, self.TEXT).get("typed"), 40)
+
+    def test_the_tree_is_switched_on_only_where_the_field_is_not_named(self):
+        session = self.fresh()
+        self.assertTrue(self.type(session, self.TEXT)["ok"])
+        self.assertEqual(self.front()["switched"], 0)
+        self.mac.do("page", 0, 0.1)
+        self.assertTrue(self.send(session, "key", combo="a")["ok"])
+        self.mac.advance(1)
+        self.assertEqual(self.front()["switched"], 0)
+        for _ in range(2):
+            self.assertTrue(self.type(session, self.TEXT)["ok"])
+            self.assertEqual(self.front()["switched"], 1)
+
+    def test_a_password_field_that_only_the_tree_names_gets_nothing(self):
+        for key in (None, "tab"):
+            with self.subTest(key=key):
+                session = self.fresh()
+                self.mac.do("page", 0, 0.3)
+                self.mac.do("subrole", "AXSecureTextField", None)
+                if key:
+                    self.assertTrue(self.send(session, "key", combo=key)["ok"])
+                reply = self.type(session, self.TEXT)
+                self.assertRefused(reply)
+                self.assertIn("typed 0 of 40 characters", reply["error"])
+                self.mac.advance(1)
+                self.assertNotIn("x", self.landed())
+
+    def test_the_guards_hold_while_the_field_is_looked_up(self):
+        for guard in ("secureAtRequest", "ownerAtRequest"):
+            for late in (0, 1):
+                for request in range(1, 7):
+                    with self.subTest(guard, late=late, request=request):
+                        session = self.fresh()
+                        self.mac.do("page", late, 0)
+                        self.mac.set(guard, request)
+                        reply = self.type(session, self.TEXT)
+                        self.mac.set(guard, 0)
+                        self.assertRefused(reply)
+                        self.assertIn("typed 0 of 40", reply["error"])
+                        self.assertNotIn("x", self.landed())
+
+    def test_a_field_that_does_not_answer_at_first_is_a_success(self):
+        for stall in (0.1, 1):
+            with self.subTest(stall=stall):
+                session = self.fresh()
+                self.mac.do("stall", stall)
+                self.assertEqual(self.type(session, self.TEXT).get("typed"), 40)
+                self.assertLessEqual(self.front()["longestWait"], 0.05)
+
+    def test_the_command_ends_with_its_own_exit_code(self):
+        self.fresh()
+        self.mac.do("focused_element", False)
+        with tempfile.TemporaryFile("w+") as stderr, mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(SystemExit) as ended:
+                machands.main(["type", self.TEXT])
+            stderr.seek(0)
+            self.assertIn("sent 40 characters, but could not confirm", stderr.read())
+        self.assertEqual(ended.exception.code, 3)
+
+    def test_serve_and_mcp_say_that_it_is_no_success(self):
+        self.fresh()
+        self.mac.do("focused_element", False)
+        body = json.dumps({"op": "type", "text": self.TEXT}).encode()
+        frame = self.piped(lambda: machands.serve(None), struct.pack(">I", len(body)) + body)
+        self.assertUnconfirmed(json.loads(frame[4:]), 40)
+        line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "type_text", "arguments": {"text": self.TEXT},
+        }})
+        result = json.loads(self.piped(machands.mcp, line.encode() + b"\n"))["result"]
+        self.assertTrue(result["isError"])
+        self.assertTrue(result["content"][0]["text"].startswith("sent 40 characters, but could not confirm"))
 
 
 class TargetTest(MacTest):
