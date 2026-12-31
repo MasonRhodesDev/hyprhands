@@ -332,7 +332,7 @@ B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
     #[test]
     fn a_physical_press_while_the_agent_types_still_latches() {
         let s = seat();
-        s.lock().unwrap().begin();
+        s.lock().unwrap().begin(None, Instant::now());
         let mut src = Scripted(vec![vec![physical()]]);
         assert!(pump(&mut src, &s, Duration::ZERO).is_some());
     }
@@ -341,10 +341,10 @@ B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
     fn a_virtual_press_during_the_agents_own_input_is_its_echo() {
         let s = seat();
         let now = Instant::now();
-        s.lock().unwrap().begin();
+        s.lock().unwrap().begin(None, now);
         s.lock().unwrap().key_pressed(&remapped(), now);
         assert!(s.lock().unwrap().reason().is_none());
-        s.lock().unwrap().end(None, now);
+        s.lock().unwrap().end(crate::takeover::Outcome { cursor: None, held: false, may_warp: true }, now);
         s.lock().unwrap().key_pressed(&remapped(), now + SETTLE / 2);
         assert!(s.lock().unwrap().reason().is_none());
         s.lock()

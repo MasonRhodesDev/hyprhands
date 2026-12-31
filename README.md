@@ -123,7 +123,8 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 
 Every input request takes an optional `caption`, shown on screen while it runs.
 A held button is let go when the session pauses or stops, when the connection drops, and on SIGTERM,
-SIGINT and SIGHUP. An `up` is refused during the pause and fails with "not held" after it.
+SIGINT and SIGHUP. Moving the mouse past the tolerance during a hold pauses the session, however fast
+requests arrive. An `up` is refused during the pause and fails with "not held" after it.
 `src/proto.rs` and `src/server.rs` are the reference.
 
 ## Themes

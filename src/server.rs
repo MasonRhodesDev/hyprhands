@@ -19,7 +19,7 @@ use crate::overlay::{self, Overlay};
 use crate::pointer::{Button, CLICK_SETTLE, Pointer, VirtualPointer, Wire};
 use crate::theme::Theme;
 use crate::screentext;
-use crate::takeover::Takeover;
+use crate::takeover::{Outcome, Takeover};
 use crate::wl::Wl;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -34,6 +34,7 @@ const CURSOR_POLL: Duration = Duration::from_millis(100);
 const LAUNCH_WAIT: Duration = Duration::from_secs(10);
 /// Ops that put input on the seat: refused once the owner took over or pressed the panic file.
 const INPUT_OPS: [&str; 13] = ["click", "down", "up", "drag", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn", "action"];
+const OPS_THAT_NEVER_WARP: [&str; 5] = ["move", "scroll", "down", "up", "drag"];
 
 pub fn stop_file() -> PathBuf {
     hypr::runtime_dir().join("hyprhands-stop")
@@ -255,9 +256,10 @@ impl Server {
         });
         let (hypr, seat, fb) = (self.hypr.clone(), self.takeover.clone(), self.feedback.clone());
         std::thread::spawn(move || loop {
+            let asked = Instant::now();
             let cursor = hypr.cursor().ok();
             if let Some(pos) = cursor {
-                seat.lock().unwrap().cursor_seen(pos, Instant::now());
+                seat.lock().unwrap().cursor_seen(pos, asked);
             }
             fb.sync(&seat, cursor);
             std::thread::sleep(CURSOR_POLL);
@@ -327,13 +329,16 @@ impl Server {
         let op = req["op"].as_str().ok_or_else(|| anyhow!("request without an op"))?;
         if INPUT_OPS.contains(&op) {
             self.ensure_driving()?;
-            self.takeover.lock().unwrap().begin();
-            if let Some(o) = &self.feedback.overlay {
-                o.caption(req["caption"].as_str().map_or_else(|| describe(op, req), str::to_owned));
-            }
-            let result = self.input(op, req);
-            let cursor = self.hypr.cursor().ok();
-            self.takeover.lock().unwrap().end(cursor, Instant::now());
+            let found_at = self.pointer.is_holding().then(|| self.hypr.cursor().ok()).flatten();
+            self.takeover.lock().unwrap().begin(found_at, Instant::now());
+            let result = self.ensure_driving().and_then(|()| {
+                if let Some(o) = &self.feedback.overlay {
+                    o.caption(req["caption"].as_str().map_or_else(|| describe(op, req), str::to_owned));
+                }
+                self.input(op, req)
+            });
+            let outcome = Outcome { cursor: self.hypr.cursor().ok(), held: self.pointer.is_holding(), may_warp: !OPS_THAT_NEVER_WARP.contains(&op) };
+            self.takeover.lock().unwrap().end(outcome, Instant::now());
             return result.map(|v| (v, None));
         }
         match op {

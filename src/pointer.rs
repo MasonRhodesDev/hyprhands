@@ -101,6 +101,10 @@ impl<W: Wire> Pointer<W> {
         matches!(*self.grip(), Grip::Closed)
     }
 
+    pub fn is_holding(&self) -> bool {
+        matches!(&*self.grip(), Grip::Open(held) if !held.is_empty())
+    }
+
     pub fn ensure_free(&self, button: Button) -> Result<()> {
         self.grip().without(button).map(|_| ())
     }

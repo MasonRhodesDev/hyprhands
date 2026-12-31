@@ -4,8 +4,8 @@
 //! is a pause: physical activity keeps it going, and once the owner has been idle that long
 //! `try_resume` takes a fresh baseline and hands the seat back. Without one, the latch lasts
 //! until the next session's `baseline`. Observations while hyprhands' own input runs, and for `SETTLE` after it, are its
-//! own echo (the pointer it moved, the focus it changed) and never count, but `hand_moved` reports a
-//! move that a drag knows was not its own. The cursor seen during
+//! own echo (the pointer it moved, the focus it changed) and never count, except that a hand on the
+//! mouse counts at any time while a button is held. The cursor seen during
 //! the echo becomes where hyprhands left it: the owner's config may warp it after a focus change
 //! (`cursor:no_warps = false` sends it to the focused window's centre), and that warp lands after
 //! the dispatch has already answered.
@@ -27,11 +27,20 @@ pub struct Takeover {
     idle: Option<Duration>,
     last_activity: Option<Instant>,
     pushed: (f64, f64),
+    held: bool,
+    ended: Option<Instant>,
+    warp_until: Option<Instant>,
+}
+
+pub struct Outcome {
+    pub cursor: Option<(f64, f64)>,
+    pub held: bool,
+    pub may_warp: bool,
 }
 
 impl Takeover {
     pub fn new(tolerance: f64, idle: Option<Duration>) -> Self {
-        Self { tolerance, expected: None, busy: 0, quiet_until: None, reason: None, idle, last_activity: None, pushed: (0.0, 0.0) }
+        Self { tolerance, expected: None, busy: 0, quiet_until: None, reason: None, idle, last_activity: None, pushed: (0.0, 0.0), held: false, ended: None, warp_until: None }
     }
 
     pub fn resumable(&self) -> bool {
@@ -68,16 +77,32 @@ impl Takeover {
         true
     }
 
-    pub fn begin(&mut self) {
+    pub fn begin(&mut self, cursor: Option<(f64, f64)>, now: Instant) {
+        if !self.held {
+            self.pushed = (0.0, 0.0);
+        } else if let Some(pos) = cursor {
+            self.seen_while_held(pos, now);
+        }
         self.busy += 1;
-        self.pushed = (0.0, 0.0);
+    }
+
+    fn seen_while_held(&mut self, pos: (f64, f64), now: Instant) {
+        if self.busy > 0 || self.ended.is_some_and(|ended| now < ended) {
+            return;
+        }
+        let left_at = self.expected.replace(pos);
+        if let Some(left_at) = left_at
+            && self.warp_until.is_none_or(|until| now >= until)
+        {
+            self.hand_moved(left_at, pos, now);
+        }
     }
 
     pub fn hand_moved(&mut self, from: (f64, f64), to: (f64, f64), now: Instant) {
         self.pushed = (self.pushed.0 + to.0 - from.0, self.pushed.1 + to.1 - from.1);
         let drift = self.pushed.0.hypot(self.pushed.1);
         if drift > self.tolerance {
-            self.latch(format!("owner took over: mouse moved {drift:.0}px during a drag"), now);
+            self.latch(format!("owner took over: mouse moved {drift:.0}px while hyprhands held a button"), now);
         }
     }
 
@@ -86,16 +111,24 @@ impl Takeover {
         self.expected = Some(cursor);
     }
 
-    /// Input finished; `cursor` is where it left the pointer (None if it could not be read).
-    pub fn end(&mut self, cursor: Option<(f64, f64)>, now: Instant) {
+    pub fn end(&mut self, outcome: Outcome, now: Instant) {
         self.busy = self.busy.saturating_sub(1);
-        if cursor.is_some() {
-            self.expected = cursor;
+        self.held = outcome.held;
+        if outcome.cursor.is_some() || outcome.held {
+            self.expected = outcome.cursor;
         }
+        self.ended = Some(now);
         self.quiet_until = Some(now + SETTLE);
+        if outcome.may_warp {
+            self.warp_until = self.quiet_until;
+        }
     }
 
     pub fn cursor_seen(&mut self, pos: (f64, f64), now: Instant) {
+        if self.held && self.reason.is_none() {
+            self.seen_while_held(pos, now);
+            return;
+        }
         let Some(exp) = self.expected else { return };
         if self.reason.is_some() {
             if (pos.0 - exp.0).hypot(pos.1 - exp.1) >= 1.0 {
@@ -143,6 +176,97 @@ mod tests {
         (t, Instant::now())
     }
 
+    fn idle_at(cursor: Option<(f64, f64)>) -> Outcome {
+        Outcome { cursor, held: false, may_warp: true }
+    }
+
+    fn holding_at(cursor: (f64, f64)) -> Outcome {
+        Outcome { cursor: Some(cursor), held: true, may_warp: false }
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn hold(pace: u32, hand: impl Fn(u32) -> f64) -> (Takeover, u32) {
+        let (mut t, start) = seat();
+        let mut left_at = (500.0, 500.0);
+        let mut pushed_when_left = 0.0;
+        t.begin(None, start);
+        t.end(holding_at(left_at), start);
+        for ms in 1..=10_000 {
+            let now = start + MS * ms;
+            let cursor = (left_at.0, left_at.1 + hand(ms) - pushed_when_left);
+            if ms % pace == 0 {
+                t.begin(Some(cursor), now);
+                left_at = (500.0 + f64::from(ms % 700), 500.0);
+                pushed_when_left = hand(ms);
+                t.cursor_seen(left_at, now);
+                t.end(holding_at(left_at), now);
+            } else if ms % 100 == 50 {
+                t.cursor_seen(cursor, now);
+            }
+            if t.reason().is_some() {
+                return (t, ms);
+            }
+        }
+        (t, 10_000)
+    }
+
+    #[test]
+    fn a_hand_takes_over_a_hold_however_fast_the_client_moves() {
+        for pace in [7, 30, 99, 300, 399, 1000] {
+            let (t, ms) = hold(pace, |ms| f64::from(ms) * 0.2);
+            assert!(t.reason().is_some(), "a move every {pace} ms hides the hand");
+            assert!(ms <= 325 + 100, "a move every {pace} ms delays the takeover to {ms} ms");
+        }
+    }
+
+    #[test]
+    fn a_hold_with_only_the_moves_of_the_client_goes_on() {
+        for pace in [7, 30, 99, 300, 399, 1000] {
+            let (t, _) = hold(pace, |_| 0.0);
+            assert_eq!(t.reason(), None, "a move every {pace} ms counts as a hand");
+        }
+    }
+
+    #[test]
+    fn a_cursor_asked_for_before_a_move_ended_is_not_a_hand() {
+        let (mut t, now) = seat();
+        t.begin(None, now);
+        t.end(holding_at((500.0, 500.0)), now);
+        t.begin(Some((500.0, 500.0)), now + MS * 10);
+        t.end(holding_at((900.0, 500.0)), now + MS * 14);
+        t.cursor_seen((500.0, 500.0), now + MS * 9);
+        t.cursor_seen((500.0, 500.0), now + MS * 13);
+        t.cursor_seen((900.0, 500.0), now + MS * 15);
+        assert!(t.reason().is_none());
+    }
+
+    #[test]
+    fn a_warp_after_a_focus_change_during_a_hold_is_ours_and_a_hand_after_it_is_not() {
+        let (mut t, now) = seat();
+        t.begin(None, now);
+        t.end(Outcome { may_warp: true, ..holding_at((500.0, 500.0)) }, now);
+        t.cursor_seen((900.0, 700.0), now + MS * 100);
+        t.begin(Some((900.0, 700.0)), now + MS * 200);
+        t.end(holding_at((910.0, 700.0)), now + MS * 201);
+        assert!(t.reason().is_none());
+        t.cursor_seen((910.0, 800.0), now + SETTLE + MS);
+        assert!(t.reason().is_some());
+    }
+
+    #[test]
+    fn a_hold_goes_on_after_a_move_whose_end_could_not_be_read() {
+        let (mut t, now) = seat();
+        t.begin(None, now);
+        t.end(holding_at((500.0, 500.0)), now);
+        t.begin(Some((500.0, 500.0)), now + MS * 10);
+        t.end(Outcome { cursor: None, ..holding_at((0.0, 0.0)) }, now + MS * 12);
+        t.cursor_seen((900.0, 500.0), now + MS * 20);
+        assert!(t.reason().is_none());
+        t.cursor_seen((900.0, 600.0), now + MS * 120);
+        assert!(t.reason().is_some());
+    }
+
     #[test]
     fn small_drift_is_still_ours_a_hand_on_the_mouse_latches() {
         let (mut t, now) = seat();
@@ -157,9 +281,9 @@ mod tests {
     #[test]
     fn our_own_moves_and_their_settle_never_count() {
         let (mut t, now) = seat();
-        t.begin();
+        t.begin(None, now);
         t.cursor_seen((1500.0, 900.0), now);
-        t.end(Some((1500.0, 900.0)), now);
+        t.end(idle_at(Some((1500.0, 900.0))), now);
         t.cursor_seen((1520.0, 910.0), now + Duration::from_millis(100));
         let later = now + SETTLE + Duration::from_millis(100);
         t.cursor_seen((1510.0, 905.0), later);
@@ -171,7 +295,7 @@ mod tests {
     #[test]
     fn a_drag_that_finds_the_cursor_where_it_left_it_never_latches() {
         let (mut t, now) = seat();
-        t.begin();
+        t.begin(None, now);
         for step in 0..1000 {
             let at = (500.0 + f64::from(step) * 3.0, 500.0);
             t.cursor_seen(at, now);
@@ -183,7 +307,7 @@ mod tests {
     #[test]
     fn a_hand_that_pushes_against_a_drag_adds_up_until_it_latches() {
         let (mut t, now) = seat();
-        t.begin();
+        t.begin(None, now);
         for step in 0..64 {
             let at = (500.0 + f64::from(step) * 10.0, 500.0);
             t.cursor_seen(at, now);
@@ -191,13 +315,13 @@ mod tests {
         }
         assert!(t.reason().is_none());
         t.hand_moved((1140.0, 500.0), (1140.0, 501.0), now);
-        assert_eq!(t.reason(), Some("owner took over: mouse moved 65px during a drag"));
+        assert_eq!(t.reason(), Some("owner took over: mouse moved 65px while hyprhands held a button"));
     }
 
     #[test]
     fn a_cursor_that_shakes_by_a_pixel_during_a_drag_does_not_latch() {
         let (mut t, now) = seat();
-        t.begin();
+        t.begin(None, now);
         for step in 0..1000 {
             let shake = if step % 2 == 0 { 1.0 } else { -1.0 };
             t.hand_moved((500.0, 500.0), (500.0 + shake, 500.0 - shake), now);
@@ -209,9 +333,9 @@ mod tests {
     fn what_a_hand_pushed_in_one_drag_does_not_count_in_the_next() {
         let (mut t, now) = seat();
         for _ in 0..3 {
-            t.begin();
+            t.begin(None, now);
             t.hand_moved((500.0, 500.0), (550.0, 500.0), now);
-            t.end(Some((500.0, 500.0)), now);
+            t.end(idle_at(Some((500.0, 500.0))), now);
         }
         assert!(t.reason().is_none());
     }
@@ -219,8 +343,8 @@ mod tests {
     #[test]
     fn a_warp_that_lands_after_the_op_answered_is_ours() {
         let (mut t, now) = seat();
-        t.begin();
-        t.end(Some((500.0, 500.0)), now); // read before the compositor's warp landed
+        t.begin(None, now);
+        t.end(idle_at(Some((500.0, 500.0))), now); // read before the compositor's warp landed
         t.cursor_seen((-540.0, 510.0), now + Duration::from_millis(100));
         let later = now + SETTLE + Duration::from_millis(100);
         t.cursor_seen((-540.0, 510.0), later);
