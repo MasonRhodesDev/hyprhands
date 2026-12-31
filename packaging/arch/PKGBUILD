@@ -18,7 +18,7 @@ depends=('gcc-libs' 'glibc' 'hyprland' 'at-spi2-core')
 makedepends=('cargo' 'git')
 options=('!lto' '!debug')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('ff85934e412cf76562ea957bb380b1c3adcbd109089cc15ba8ccc0b6cc0b0e03')
+sha256sums=('c048682fc83b83681ebe3917846d438f8070858093924938ed599912568d9ae7')
 
 prepare() {
   cd "$pkgname-$pkgver"
