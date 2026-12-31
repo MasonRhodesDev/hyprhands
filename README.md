@@ -113,6 +113,7 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | `config` | your loaded binds and keyboard options |
 | `find_window` | a window's address by `class` |
 | `move`, `click`, `scroll` | `x`, `y` in the monitor's logical px; `button`, `notches` |
+| `move` with `steps` or `duration` | travel from the cursor to `x`, `y` in a straight line instead of one jump, with the limits and defaults of `drag`; it stops with an error if you take over on the way |
 | `down`, `up` | press a mouse `button` (`left` by default, `right`, `middle`) and keep it down, then let it go; with `x` and `y` the pointer moves there first |
 | `drag` | press a `button` at `from`, move to `to` and let go, both `[x, y]` in the same px; `steps` from 1 to 1000 (default 20) spread over a `duration` of 0 to 10000 ms (default 400) |
 | `key` | a `combo` like `ctrl+shift+t`; `allow_bind` to trigger one of your binds |
@@ -181,7 +182,8 @@ machands stop | resume            refuse all input until resume
 request matches. `launch` and `spawn` take an `app` name with an optional `url` and `args` instead
 of an `argv`. They and `bring` reply once the window is in front, or with an error after 20 seconds.
 `tree` replies with a list of `nodes` instead of XML.
-`screenshot` replies with JPEG or PNG and ignores `region`. There is no `config`, `action`, `down`, `up` or `drag`.
+`screenshot` replies with JPEG or PNG and ignores `region`. There is no `config`, `action`, `down`, `up` or `drag`,
+and `move` ignores `steps` and `duration` and always jumps.
 
 Coordinates are logical points of the driven screen. The tree comes back as a flat list of AX
 nodes with ids that `press` (AXPress) and the `ax_*` requests act on, valid for the last two trees.

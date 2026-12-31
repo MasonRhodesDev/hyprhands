@@ -12,12 +12,16 @@ const LONGEST_SLEEP: Duration = Duration::from_millis(10);
 
 pub type Point = (f64, f64);
 
+pub struct Glide {
+    steps: u32,
+    duration: Duration,
+}
+
 pub struct Drag {
     pub from: Point,
     pub to: Point,
     pub button: Button,
-    steps: u32,
-    duration: Duration,
+    glide: Glide,
 }
 
 pub trait Stage {
@@ -28,14 +32,44 @@ pub trait Stage {
     fn sleep(&mut self, time: Duration);
 }
 
+impl Glide {
+    pub fn parse(req: &Value) -> Result<Self> {
+        Ok(Self {
+            steps: whole(req, "steps", DEFAULT_STEPS, STEPS)? as u32,
+            duration: Duration::from_millis(whole(req, "duration", DEFAULT_DURATION_MS, DURATION_MS)?),
+        })
+    }
+
+    pub fn requested(req: &Value) -> Result<Option<Self>> {
+        if req["steps"].is_null() && req["duration"].is_null() {
+            return Ok(None);
+        }
+        Self::parse(req).map(Some)
+    }
+
+    pub fn travel(&self, from: Point, to: Point, stage: &mut impl Stage) -> Result<()> {
+        let left_at = stage.elapsed();
+        for step in 1..=self.steps {
+            wait_until(stage, left_at + self.duration * step / self.steps)?;
+            stage.place(self.after(step, from, to))?;
+        }
+        Ok(())
+    }
+
+    fn after(&self, step: u32, from: Point, to: Point) -> Point {
+        let done = f64::from(step) / f64::from(self.steps);
+        let between = |from: f64, to: f64| from * (1.0 - done) + to * done;
+        (between(from.0, to.0), between(from.1, to.1))
+    }
+}
+
 impl Drag {
     pub fn parse(req: &Value) -> Result<Self> {
         Ok(Self {
             from: point(req, "from")?,
             to: point(req, "to")?,
             button: Button::parse(req)?,
-            steps: whole(req, "steps", DEFAULT_STEPS, STEPS)? as u32,
-            duration: Duration::from_millis(whole(req, "duration", DEFAULT_DURATION_MS, DURATION_MS)?),
+            glide: Glide::parse(req)?,
         })
     }
 
@@ -53,18 +87,8 @@ impl Drag {
     fn travel(&self, stage: &mut impl Stage) -> Result<()> {
         stage.check()?;
         stage.ripple(self.from);
-        let pressed_at = stage.elapsed();
-        for step in 1..=self.steps {
-            wait_until(stage, pressed_at + self.duration * step / self.steps)?;
-            stage.place(self.after(step))?;
-        }
+        self.glide.travel(self.from, self.to, stage)?;
         settle(stage)
-    }
-
-    fn after(&self, step: u32) -> Point {
-        let done = f64::from(step) / f64::from(self.steps);
-        let between = |from: f64, to: f64| from * (1.0 - done) + to * done;
-        (between(self.from.0, self.to.0), between(self.from.1, self.to.1))
     }
 }
 
@@ -138,6 +162,10 @@ mod tests {
         fn run(&mut self, req: Value) -> Result<()> {
             let pointer = self.pointer.clone();
             Drag::parse(&req)?.run(&pointer, self)
+        }
+
+        fn glide(&mut self, from: Point, to: Point, req: Value) -> Result<()> {
+            Glide::requested(&req)?.expect("a glide").travel(from, to, self)
         }
     }
 
@@ -297,5 +325,71 @@ mod tests {
             req[key] = value;
             assert!(Drag::parse(&req).is_err(), "{req}");
         }
+    }
+
+    #[test]
+    fn a_glide_moves_in_even_steps_takes_its_duration_and_presses_nothing() {
+        let mut d = desk();
+        d.glide((10.0, 20.0), (110.0, 60.0), json!({"steps": 4, "duration": 200})).unwrap();
+        assert_eq!(d.wire.events(), [Moved(35.0, 30.0), Moved(60.0, 40.0), Moved(85.0, 50.0), Moved(110.0, 60.0)]);
+        assert_eq!(d.ripples, []);
+        assert_eq!(d.now, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn a_glide_with_one_option_takes_the_default_of_the_other_and_ends_on_the_target() {
+        for (req, steps, ms) in [
+            (json!({"steps": 5}), 5, 400),
+            (json!({"steps": 5, "duration": null}), 5, 400),
+            (json!({"duration": 100}), 20, 100),
+            (json!({"steps": null, "duration": 100}), 20, 100),
+        ] {
+            let mut d = desk();
+            d.glide((0.1, 0.2), (0.7, -3.3), req.clone()).unwrap();
+            let events = d.wire.events();
+            assert_eq!(events.len(), steps, "{req}");
+            assert_eq!(events.last(), Some(&Moved(0.7, -3.3)), "{req}");
+            assert_eq!(d.now, Duration::from_millis(ms), "{req}");
+        }
+    }
+
+    #[test]
+    fn a_request_without_steps_and_duration_is_no_glide() {
+        for req in [json!({"x": 1, "y": 2}), json!({"steps": null, "duration": null}), json!({"steps": null})] {
+            assert!(Glide::requested(&req).unwrap().is_none(), "{req}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_glide_fails_with_the_text_of_a_wrong_drag() {
+        for (key, value, text) in [
+            ("steps", json!(0), r#""steps" is 0, not a whole number from 1 to 1000"#),
+            ("steps", json!("20"), r#""steps" is "20", not a whole number from 1 to 1000"#),
+            ("duration", json!(10_001), r#""duration" is 10001, not a whole number from 0 to 10000"#),
+            ("duration", json!(0.5), r#""duration" is 0.5, not a whole number from 0 to 10000"#),
+        ] {
+            let mut req = json!({"from": [1, 2], "to": [3, 4]});
+            req[key] = value;
+            assert_eq!(Glide::requested(&req).err().unwrap().to_string(), text);
+            assert_eq!(Drag::parse(&req).err().unwrap().to_string(), text);
+        }
+    }
+
+    #[test]
+    fn a_takeover_on_the_way_stops_a_glide() {
+        let mut d = desk();
+        d.owner_is_back = |events, _| moves(events) == 2;
+        let error = d.glide((0.0, 0.0), (100.0, 0.0), json!({"steps": 10})).unwrap_err();
+        assert_eq!(error.to_string(), "the owner is back");
+        assert_eq!(d.wire.events(), [Moved(10.0, 0.0), Moved(20.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_takeover_cuts_the_long_wait_of_a_glide_in_one_step_within_10_ms() {
+        let mut d = desk();
+        d.owner_is_back = |_, now| now >= Duration::from_millis(3003);
+        assert!(d.glide((0.0, 0.0), (100.0, 0.0), json!({"steps": 1, "duration": 10_000})).is_err());
+        assert_eq!(d.wire.events(), []);
+        assert!(d.now <= Duration::from_millis(3013), "{:?}", d.now);
     }
 }
