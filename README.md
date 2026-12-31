@@ -297,7 +297,8 @@ The clips above are real hyprhands sessions recorded in a QEMU VM with
 HYPR_QA=/path/to/hypr-qa/bin/hypr-qa demo/render
 ```
 
-`tests/qa` holds the scenarios that check the overlay the same way.
+`tests/qa` holds the scenarios that check the overlay, dragging, and the release of a held button the
+same way.
 
 ## Credits
 

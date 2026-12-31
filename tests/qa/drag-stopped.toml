@@ -1,0 +1,107 @@
+name     = "hyprhands-drag-stopped"
+profile  = "plain-hyprland"
+snapshot = "session-ready"
+
+[[setup]]
+push = { src = "../../target/release/hyprhands", dst = "/usr/local/bin/hyprhands", mode = "0755" }
+
+[[setup]]
+session = "timeout 30 foot true"
+
+[hyprhands]
+argv = ["hyprhands", "serve", "--monitor", "Virtual-1"]
+
+[[step]]
+id = "text"
+do = { hyprhands = { op = "launch", argv = ["foot", "sh", "-c", "yes 'press, move while held, let go' | head -n 28; sleep 600"] } }
+settle_ms = 1200
+
+[[step]]
+id = "down"
+do = { hyprhands = { op = "down", x = 200, y = 200 } }
+settle_ms = 700
+
+  [[step.expect]]
+  at = "+300ms..+600ms"
+  anchor = "ack"
+  check = "pixel"
+  region = [40, 230, 200, 60]
+  color = "#ffffff"
+  tolerance = 40
+  min_fraction = 0.5
+  not = true
+
+[[step]]
+id = "move-while-held"
+do = { hyprhands = { op = "move", x = 300, y = 400 } }
+settle_ms = 700
+
+  [[step.expect]]
+  at = "+300ms..+600ms"
+  anchor = "ack"
+  check = "pixel"
+  region = [40, 230, 200, 60]
+  color = "#ffffff"
+  tolerance = 40
+  min_fraction = 0.5
+  mode = "all"
+
+  [[step.expect]]
+  at = "+300ms..+600ms"
+  anchor = "ack"
+  check = "pixel"
+  region = [40, 480, 200, 60]
+  color = "#ffffff"
+  tolerance = 40
+  min_fraction = 0.5
+  not = true
+
+[[step]]
+id = "ended"
+do = { session = 'hyprhands stop; sleep 1' }
+settle_ms = 700
+
+  [[step.expect]]
+  at = "+300ms..+600ms"
+  anchor = "ack"
+  check = "pixel"
+  region = [40, 230, 200, 60]
+  color = "#ffffff"
+  tolerance = 40
+  min_fraction = 0.5
+  mode = "all"
+
+  [[step.expect]]
+  at = "+300ms..+600ms"
+  anchor = "ack"
+  check = "pixel"
+  region = [40, 480, 200, 60]
+  color = "#ffffff"
+  tolerance = 40
+  min_fraction = 0.5
+  not = true
+
+[[step]]
+id = "let-go"
+do = { vmkit = ["move", "300", "650"] }
+settle_ms = 700
+
+  [[step.expect]]
+  at = "+300ms..+600ms"
+  anchor = "ack"
+  check = "pixel"
+  region = [40, 230, 200, 60]
+  color = "#ffffff"
+  tolerance = 40
+  min_fraction = 0.5
+  mode = "all"
+
+  [[step.expect]]
+  at = "+300ms..+600ms"
+  anchor = "ack"
+  check = "pixel"
+  region = [40, 480, 200, 60]
+  color = "#ffffff"
+  tolerance = 40
+  min_fraction = 0.5
+  not = true
