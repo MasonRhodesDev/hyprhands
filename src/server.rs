@@ -33,7 +33,7 @@ const CURSOR_POLL: Duration = Duration::from_millis(100);
 const LAUNCH_WAIT: Duration = Duration::from_secs(10);
 const CLICK_SETTLE: Duration = Duration::from_millis(20);
 /// Ops that put input on the seat: refused once the owner took over or pressed the panic file.
-const INPUT_OPS: [&str; 10] = ["click", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn", "action"];
+const INPUT_OPS: [&str; 12] = ["click", "down", "up", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn", "action"];
 
 pub fn stop_file() -> PathBuf {
     hypr::runtime_dir().join("hyprhands-stop")
@@ -450,6 +450,15 @@ impl Server {
         self.hypr.move_cursor(gx, gy)
     }
 
+    fn approach(&self, at: Option<(f64, f64)>) -> Result<()> {
+        if let Some((x, y)) = at {
+            self.move_to(x, y)?;
+            std::thread::sleep(CLICK_SETTLE);
+            self.ensure_driving()?;
+        }
+        Ok(())
+    }
+
     fn focus_agent_window(&self) -> Result<()> {
         if let Some(w) = self.window()?
             && let Some(addr) = w["address"].as_str()
@@ -484,12 +493,28 @@ impl Server {
                 let button = Button::parse(req)?;
                 let (x, y) = (Self::arg_f64(req, "x")?, Self::arg_f64(req, "y")?);
                 self.pointer.ensure_free(button)?;
-                self.move_to(x, y)?;
-                std::thread::sleep(CLICK_SETTLE);
+                self.approach(Some((x, y)))?;
                 self.pointer.click(button)?;
                 if let Some(o) = &self.feedback.overlay {
                     o.click(x, y);
                 }
+            }
+            "down" => {
+                let (button, at) = (Button::parse(req)?, optional_point(req)?);
+                self.pointer.ensure_free(button)?;
+                self.approach(at)?;
+                self.pointer.press(button)?;
+                self.ensure_driving()?;
+                if let (Some(o), Ok(cursor)) = (&self.feedback.overlay, self.hypr.cursor()) {
+                    let (x, y) = self.to_local(cursor);
+                    o.click(x, y);
+                }
+            }
+            "up" => {
+                let (button, at) = (Button::parse(req)?, optional_point(req)?);
+                self.pointer.ensure_held(button)?;
+                self.approach(at)?;
+                self.pointer.release(button)?;
             }
             "scroll" => {
                 if let (Some(x), Some(y)) = (req["x"].as_f64(), req["y"].as_f64()) {
@@ -594,6 +619,13 @@ impl Server {
     }
 }
 
+fn optional_point(req: &Value) -> Result<Option<(f64, f64)>> {
+    if req["x"].is_null() && req["y"].is_null() {
+        return Ok(None);
+    }
+    Ok(Some((Server::arg_f64(req, "x")?, Server::arg_f64(req, "y")?)))
+}
+
 fn refusal(takeover: &Takeover) -> Option<String> {
     if stop_file().exists() {
         return Some("stopped: the panic file exists".into());
@@ -652,8 +684,14 @@ impl Drop for Server {
 /// arguments, short. Typed text is shown (the owner is watching it land anyway), cut to a line.
 fn describe(op: &str, req: &Value) -> String {
     let num = |k: &str| req[k].as_f64().map_or_else(|| "?".into(), |v| format!("{v:.0}"));
+    let button = req["button"].as_str().filter(|b| *b != "left").map_or(String::new(), |b| format!(" ({b})"));
+    let stays_put = req["x"].is_null() && req["y"].is_null();
     match op {
-        "click" => format!("click {}, {}{}", num("x"), num("y"), req["button"].as_str().filter(|b| *b != "left").map_or(String::new(), |b| format!(" ({b})"))),
+        "click" => format!("click {}, {}{button}", num("x"), num("y")),
+        "down" if stays_put => format!("hold the button{button}"),
+        "down" => format!("hold {}, {}{button}", num("x"), num("y")),
+        "up" if stays_put => format!("release the button{button}"),
+        "up" => format!("release at {}, {}{button}", num("x"), num("y")),
         "move" => format!("move to {}, {}", num("x"), num("y")),
         "scroll" => {
             let n = req["notches"].as_i64().unwrap_or(0);
@@ -762,6 +800,30 @@ mod tests {
         assert_eq!(describe("launch", &json!({"argv": ["chromium", "--x"]})), "launch chromium");
         assert_eq!(describe("type", &json!({"text": "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z5A"})), "type \u{201c}[redacted]\u{201d}");
         assert_eq!(describe("action", &json!({"ref": ":1.2/a", "name": "press"})), "press an element");
+    }
+
+    #[test]
+    fn a_hold_and_its_release_say_where_and_with_which_button() {
+        assert_eq!(describe("down", &json!({"x": 10, "y": 20})), "hold 10, 20");
+        assert_eq!(describe("down", &json!({"x": 10, "y": 20, "button": "right"})), "hold 10, 20 (right)");
+        assert_eq!(describe("down", &json!({})), "hold the button");
+        assert_eq!(describe("up", &json!({"x": 10, "y": 20, "button": "left"})), "release at 10, 20");
+        assert_eq!(describe("up", &json!({"button": "middle"})), "release the button (middle)");
+    }
+
+    #[test]
+    fn a_hold_takes_both_coordinates_or_none() {
+        assert_eq!(optional_point(&json!({})).unwrap(), None);
+        assert_eq!(optional_point(&json!({"x": 10, "y": 20.5})).unwrap(), Some((10.0, 20.5)));
+        for wrong in [json!({"x": 10}), json!({"y": 20}), json!({"x": "10", "y": 20}), json!({"x": 10, "y": [20]})] {
+            assert!(optional_point(&wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn holding_a_button_is_input_the_owner_can_stop() {
+        assert!(INPUT_OPS.contains(&"down"));
+        assert!(INPUT_OPS.contains(&"up"));
     }
 
     #[test]
