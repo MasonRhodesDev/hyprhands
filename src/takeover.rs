@@ -4,7 +4,8 @@
 //! is a pause: physical activity keeps it going, and once the owner has been idle that long
 //! `try_resume` takes a fresh baseline and hands the seat back. Without one, the latch lasts
 //! until the next session's `baseline`. Observations while hyprhands' own input runs, and for `SETTLE` after it, are its
-//! own echo (the pointer it moved, the focus it changed) and never count. The cursor seen during
+//! own echo (the pointer it moved, the focus it changed) and never count, but `hand_moved` reports a
+//! move that a drag knows was not its own. The cursor seen during
 //! the echo becomes where hyprhands left it: the owner's config may warp it after a focus change
 //! (`cursor:no_warps = false` sends it to the focused window's centre), and that warp lands after
 //! the dispatch has already answered.
@@ -25,11 +26,12 @@ pub struct Takeover {
     reason: Option<String>,
     idle: Option<Duration>,
     last_activity: Option<Instant>,
+    pushed: (f64, f64),
 }
 
 impl Takeover {
     pub fn new(tolerance: f64, idle: Option<Duration>) -> Self {
-        Self { tolerance, expected: None, busy: 0, quiet_until: None, reason: None, idle, last_activity: None }
+        Self { tolerance, expected: None, busy: 0, quiet_until: None, reason: None, idle, last_activity: None, pushed: (0.0, 0.0) }
     }
 
     pub fn resumable(&self) -> bool {
@@ -68,6 +70,15 @@ impl Takeover {
 
     pub fn begin(&mut self) {
         self.busy += 1;
+        self.pushed = (0.0, 0.0);
+    }
+
+    pub fn hand_moved(&mut self, from: (f64, f64), to: (f64, f64), now: Instant) {
+        self.pushed = (self.pushed.0 + to.0 - from.0, self.pushed.1 + to.1 - from.1);
+        let drift = self.pushed.0.hypot(self.pushed.1);
+        if drift > self.tolerance {
+            self.latch(format!("owner took over: mouse moved {drift:.0}px during a drag"), now);
+        }
     }
 
     /// Where hyprhands' own input is known to be sending the cursor, ahead of seeing it there.
@@ -155,6 +166,54 @@ mod tests {
         assert!(t.reason().is_none());
         t.cursor_seen((1500.0, 1100.0), later);
         assert!(t.reason().is_some());
+    }
+
+    #[test]
+    fn a_drag_that_finds_the_cursor_where_it_left_it_never_latches() {
+        let (mut t, now) = seat();
+        t.begin();
+        for step in 0..1000 {
+            let at = (500.0 + f64::from(step) * 3.0, 500.0);
+            t.cursor_seen(at, now);
+            t.hand_moved(at, at, now);
+        }
+        assert!(t.reason().is_none());
+    }
+
+    #[test]
+    fn a_hand_that_pushes_against_a_drag_adds_up_until_it_latches() {
+        let (mut t, now) = seat();
+        t.begin();
+        for step in 0..64 {
+            let at = (500.0 + f64::from(step) * 10.0, 500.0);
+            t.cursor_seen(at, now);
+            t.hand_moved(at, (at.0, at.1 + 1.0), now);
+        }
+        assert!(t.reason().is_none());
+        t.hand_moved((1140.0, 500.0), (1140.0, 501.0), now);
+        assert_eq!(t.reason(), Some("owner took over: mouse moved 65px during a drag"));
+    }
+
+    #[test]
+    fn a_cursor_that_shakes_by_a_pixel_during_a_drag_does_not_latch() {
+        let (mut t, now) = seat();
+        t.begin();
+        for step in 0..1000 {
+            let shake = if step % 2 == 0 { 1.0 } else { -1.0 };
+            t.hand_moved((500.0, 500.0), (500.0 + shake, 500.0 - shake), now);
+        }
+        assert!(t.reason().is_none());
+    }
+
+    #[test]
+    fn what_a_hand_pushed_in_one_drag_does_not_count_in_the_next() {
+        let (mut t, now) = seat();
+        for _ in 0..3 {
+            t.begin();
+            t.hand_moved((500.0, 500.0), (550.0, 500.0), now);
+            t.end(Some((500.0, 500.0)), now);
+        }
+        assert!(t.reason().is_none());
     }
 
     #[test]
