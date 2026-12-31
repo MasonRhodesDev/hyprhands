@@ -10,6 +10,7 @@
 mod a11y;
 mod config;
 mod hypr;
+mod drag;
 mod draw;
 mod keyboards;
 mod keymap;

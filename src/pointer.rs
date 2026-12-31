@@ -18,6 +18,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1:
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
+pub const CLICK_SETTLE: Duration = Duration::from_millis(20);
 const CLICK_HOLD: Duration = Duration::from_millis(20);
 const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 

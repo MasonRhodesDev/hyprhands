@@ -10,12 +10,13 @@
 use crate::a11y::{self, A11y};
 use crate::config::Config;
 use crate::cursor::RobotCursor;
+use crate::drag::{Drag, Point, Stage};
 use crate::hypr::{self, EventHub, Instance, Monitor};
 use crate::keyboards::{self, Evdev, KeySource};
 use crate::keymap;
 use crate::notify::{Lasts, Notifier};
 use crate::overlay::{self, Overlay};
-use crate::pointer::{Button, Pointer, VirtualPointer, Wire};
+use crate::pointer::{Button, CLICK_SETTLE, Pointer, VirtualPointer, Wire};
 use crate::theme::Theme;
 use crate::screentext;
 use crate::takeover::Takeover;
@@ -31,9 +32,8 @@ pub const DEFAULT_TOLERANCE: f64 = 64.0;
 pub const DEFAULT_RESUME_IDLE: u64 = 5;
 const CURSOR_POLL: Duration = Duration::from_millis(100);
 const LAUNCH_WAIT: Duration = Duration::from_secs(10);
-const CLICK_SETTLE: Duration = Duration::from_millis(20);
 /// Ops that put input on the seat: refused once the owner took over or pressed the panic file.
-const INPUT_OPS: [&str; 12] = ["click", "down", "up", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn", "action"];
+const INPUT_OPS: [&str; 13] = ["click", "down", "up", "drag", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn", "action"];
 
 pub fn stop_file() -> PathBuf {
     hypr::runtime_dir().join("hyprhands-stop")
@@ -450,13 +450,22 @@ impl Server {
         self.hypr.move_cursor(gx, gy)
     }
 
-    fn approach(&self, at: Option<(f64, f64)>) -> Result<()> {
+    fn approach(&self, at: Option<Point>) -> Result<()> {
         if let Some((x, y)) = at {
             self.move_to(x, y)?;
             std::thread::sleep(CLICK_SETTLE);
             self.ensure_driving()?;
         }
         Ok(())
+    }
+
+    fn drag(&self, drag: &Drag) -> Result<()> {
+        self.pointer.ensure_free(drag.button)?;
+        let mut stage = DragStage { server: self, cursor: self.hypr.cursor()?, started: Instant::now() };
+        if let Some(o) = &self.feedback.overlay {
+            o.jump(drag.from, drag.to);
+        }
+        drag.run(&self.pointer, &mut stage)
     }
 
     fn focus_agent_window(&self) -> Result<()> {
@@ -516,6 +525,7 @@ impl Server {
                 self.approach(at)?;
                 self.pointer.release(button)?;
             }
+            "drag" => self.drag(&Drag::parse(req)?)?,
             "scroll" => {
                 if let (Some(x), Some(y)) = (req["x"].as_f64(), req["y"].as_f64()) {
                     self.move_to(x, y)?;
@@ -619,7 +629,42 @@ impl Server {
     }
 }
 
-fn optional_point(req: &Value) -> Result<Option<(f64, f64)>> {
+struct DragStage<'a> {
+    server: &'a Server,
+    cursor: Point,
+    started: Instant,
+}
+
+impl Stage for DragStage<'_> {
+    fn place(&mut self, (x, y): Point) -> Result<()> {
+        let (gx, gy) = self.server.to_global(x, y);
+        self.server.hypr.move_cursor(gx, gy)?;
+        self.cursor = self.server.hypr.cursor()?;
+        Ok(())
+    }
+
+    fn check(&mut self) -> Result<()> {
+        let left_at = std::mem::replace(&mut self.cursor, self.server.hypr.cursor()?);
+        self.server.takeover.lock().unwrap().hand_moved(left_at, self.cursor, Instant::now());
+        self.server.ensure_driving()
+    }
+
+    fn ripple(&mut self, (x, y): Point) {
+        if let Some(o) = &self.server.feedback.overlay {
+            o.click(x, y);
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn sleep(&mut self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
+fn optional_point(req: &Value) -> Result<Option<Point>> {
     if req["x"].is_null() && req["y"].is_null() {
         return Ok(None);
     }
@@ -683,7 +728,8 @@ impl Drop for Server {
 /// What the caption says an input op is doing, when the client gave none: the op and its
 /// arguments, short. Typed text is shown (the owner is watching it land anyway), cut to a line.
 fn describe(op: &str, req: &Value) -> String {
-    let num = |k: &str| req[k].as_f64().map_or_else(|| "?".into(), |v| format!("{v:.0}"));
+    let px = |v: &Value| v.as_f64().map_or_else(|| "?".into(), |v| format!("{v:.0}"));
+    let num = |k: &str| px(&req[k]);
     let button = req["button"].as_str().filter(|b| *b != "left").map_or(String::new(), |b| format!(" ({b})"));
     let stays_put = req["x"].is_null() && req["y"].is_null();
     match op {
@@ -692,6 +738,7 @@ fn describe(op: &str, req: &Value) -> String {
         "down" => format!("hold {}, {}{button}", num("x"), num("y")),
         "up" if stays_put => format!("release the button{button}"),
         "up" => format!("release at {}, {}{button}", num("x"), num("y")),
+        "drag" => format!("drag {}, {} to {}, {}{button}", px(&req["from"][0]), px(&req["from"][1]), px(&req["to"][0]), px(&req["to"][1])),
         "move" => format!("move to {}, {}", num("x"), num("y")),
         "scroll" => {
             let n = req["notches"].as_i64().unwrap_or(0);
@@ -812,6 +859,13 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_caption_names_both_ends() {
+        assert_eq!(describe("drag", &json!({"from": [10, 20], "to": [30.4, 40]})), "drag 10, 20 to 30, 40");
+        assert_eq!(describe("drag", &json!({"from": [10, 20], "to": [30, 40], "button": "right"})), "drag 10, 20 to 30, 40 (right)");
+        assert_eq!(describe("drag", &json!({"from": [10, 20]})), "drag 10, 20 to ?, ?");
+    }
+
+    #[test]
     fn a_hold_takes_both_coordinates_or_none() {
         assert_eq!(optional_point(&json!({})).unwrap(), None);
         assert_eq!(optional_point(&json!({"x": 10, "y": 20.5})).unwrap(), Some((10.0, 20.5)));
@@ -824,6 +878,7 @@ mod tests {
     fn holding_a_button_is_input_the_owner_can_stop() {
         assert!(INPUT_OPS.contains(&"down"));
         assert!(INPUT_OPS.contains(&"up"));
+        assert!(INPUT_OPS.contains(&"drag"));
     }
 
     #[test]
