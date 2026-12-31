@@ -8,6 +8,7 @@
 //! misbehaved on multi-monitor setups (hyprwm/Hyprland#6749).
 
 use crate::keymap::{self, Combo, Keymap};
+use crate::pointer::VirtualPointer;
 use anyhow::{Context, Result, anyhow, bail};
 use rustix::fs::{MemfdFlags, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
@@ -20,9 +21,6 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{zwp_virtual_keyboa
 use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1};
 
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
-const BTN_MIDDLE: u32 = 0x112;
 /// Continuous-axis length of one wheel notch (hypruse's value).
 const SCROLL_UNITS_PER_NOTCH: f64 = 15.0;
 const XKB_V1: u32 = 1;
@@ -252,26 +250,8 @@ impl Wl {
 
     // ----- pointer ------------------------------------------------------------------------
 
-    pub fn button(&mut self, name: &str, pressed: bool) -> Result<()> {
-        let code = match name {
-            "left" => BTN_LEFT,
-            "right" => BTN_RIGHT,
-            "middle" => BTN_MIDDLE,
-            other => bail!("unknown button {other:?}"),
-        };
-        let state = if pressed { wl_pointer::ButtonState::Pressed } else { wl_pointer::ButtonState::Released };
-        self.pointer.button(self.now_ms(), code, state);
-        self.pointer.frame();
-        self.roundtrip()
-    }
-
-    /// Press and release, with the short hold a physical click has; the release happens even if
-    /// the press errored, so a button is never left down.
-    pub fn click(&mut self, name: &str) -> Result<()> {
-        let pressed = self.button(name, true);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let released = self.button(name, false);
-        pressed.and(released)
+    pub fn virtual_pointer(&self) -> VirtualPointer {
+        VirtualPointer::new(self.pointer.clone(), self.conn.clone(), self.epoch)
     }
 
     /// Wheel notches under the cursor; positive scrolls down.

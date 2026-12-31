@@ -16,6 +16,7 @@ mod keymap;
 mod cursor;
 mod notify;
 mod overlay;
+mod pointer;
 mod proto;
 mod redact;
 mod screentext;

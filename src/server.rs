@@ -15,6 +15,7 @@ use crate::keyboards::{self, Evdev, KeySource};
 use crate::keymap;
 use crate::notify::{Lasts, Notifier};
 use crate::overlay::{self, Overlay};
+use crate::pointer::{Button, Pointer, VirtualPointer, Wire};
 use crate::theme::Theme;
 use crate::screentext;
 use crate::takeover::Takeover;
@@ -58,7 +59,7 @@ enum Phase {
 }
 
 /// Tells the owner when hyprhands is driving, paused for them, or stopped, and why.
-struct Feedback {
+struct Feedback<W> {
     /// The driven monitor's overlay.
     overlay: Option<overlay::Remote>,
     /// The tints on the seat's other monitors.
@@ -66,9 +67,10 @@ struct Feedback {
     notifier: Notifier,
     monitor: String,
     phase: Mutex<Phase>,
+    pointer: Arc<Pointer<W>>,
 }
 
-impl Feedback {
+impl<W: Wire> Feedback<W> {
     fn mode(&self, mode: overlay::Mode, caption: Option<String>) {
         for o in &self.seat {
             o.mode(mode);
@@ -90,6 +92,7 @@ impl Feedback {
     }
 
     fn sync(&self, takeover: &Mutex<Takeover>, cursor: Option<(f64, f64)>) {
+        self.release_if_refused(takeover);
         let mut phase = self.phase.lock().unwrap();
         if *phase == Phase::Stopped {
             return;
@@ -128,6 +131,13 @@ impl Feedback {
         }
     }
 
+    fn release_if_refused(&self, takeover: &Mutex<Takeover>) {
+        let t = takeover.lock().unwrap();
+        if refusal(&t).is_some() {
+            self.pointer.release_all();
+        }
+    }
+
     fn stop(&self, reason: &str) {
         self.mode(overlay::Mode::Stopped, Some(format!("stopped: {reason}")));
         self.notifier.show(&format!("hyprhands stopped on {}", self.monitor), reason, Lasts::For(10_000));
@@ -137,6 +147,7 @@ impl Feedback {
 pub struct Server {
     hypr: Instance,
     wl: Wl,
+    pointer: Arc<Pointer<VirtualPointer>>,
     hub: EventHub,
     monitor: Monitor,
     config: Config,
@@ -152,7 +163,7 @@ pub struct Server {
     _seat: Vec<Overlay>,
     /// Dropped last-but-one: puts the owner's cursor back.
     _cursor: Option<RobotCursor>,
-    feedback: Arc<Feedback>,
+    feedback: Arc<Feedback<VirtualPointer>>,
     keyboards: Arc<AtomicUsize>,
 }
 
@@ -160,6 +171,7 @@ impl Server {
     pub fn start(monitor: Option<&str>, opts: &Options) -> Result<Self> {
         let hypr = Instance::discover()?;
         let wl = Wl::connect()?;
+        let pointer = Arc::new(Pointer::new(wl.virtual_pointer()));
         let hub = EventHub::start(&hypr)?;
         let monitors = hypr::monitors(&hypr)?;
         let monitor = match monitor {
@@ -194,18 +206,20 @@ impl Server {
         let cursor = opts.overlay.then(|| RobotCursor::install(&hypr).ok()).flatten();
         let all: Vec<overlay::Remote> = overlay.iter().chain(&seat).map(Overlay::remote).collect();
         let notifier = Notifier::connect(opts.notify);
-        restore_on_signal(all, notifier.clone(), cursor.as_ref().map(RobotCursor::restorer));
+        restore_on_signal(pointer.clone(), all, notifier.clone(), cursor.as_ref().map(RobotCursor::restorer));
         let feedback = Arc::new(Feedback {
             overlay: overlay.as_ref().map(Overlay::remote),
             seat: seat.iter().map(Overlay::remote).collect(),
             notifier,
             monitor: monitor.name.clone(),
             phase: Mutex::new(Phase::Driving),
+            pointer: pointer.clone(),
         });
         feedback.driving();
         let server = Self {
             hypr,
             wl,
+            pointer,
             hub,
             monitor,
             config,
@@ -269,15 +283,16 @@ impl Server {
     }
 
     fn refused(&self) -> Option<String> {
-        if stop_file().exists() {
-            return Some("stopped: the panic file exists".into());
+        if self.pointer.is_closed() {
+            return Some("the session is ending".into());
         }
-        let t = self.takeover.lock().unwrap();
-        let reason = t.reason()?;
-        Some(match t.idle() {
-            Some(idle) => format!("paused: {reason}; it resumes after {} s without your input", idle.as_secs()),
-            None => reason.to_owned(),
-        })
+        refusal(&self.takeover.lock().unwrap())
+    }
+
+    fn ensure_driving(&self) -> Result<()> {
+        let Some(reason) = self.refused() else { return Ok(()) };
+        self.pointer.release_all();
+        bail!("refused: {reason}")
     }
 
     fn paused(&self) -> bool {
@@ -311,9 +326,7 @@ impl Server {
     pub fn handle(&mut self, req: &Value) -> Result<(Value, Option<Vec<u8>>)> {
         let op = req["op"].as_str().ok_or_else(|| anyhow!("request without an op"))?;
         if INPUT_OPS.contains(&op) {
-            if let Some(reason) = self.refused() {
-                bail!("refused: {reason}");
-            }
+            self.ensure_driving()?;
             self.takeover.lock().unwrap().begin();
             if let Some(o) = &self.feedback.overlay {
                 o.caption(req["caption"].as_str().map_or_else(|| describe(op, req), str::to_owned));
@@ -468,10 +481,12 @@ impl Server {
         match op {
             "move" => self.move_to(Self::arg_f64(req, "x")?, Self::arg_f64(req, "y")?)?,
             "click" => {
+                let button = Button::parse(req)?;
                 let (x, y) = (Self::arg_f64(req, "x")?, Self::arg_f64(req, "y")?);
+                self.pointer.ensure_free(button)?;
                 self.move_to(x, y)?;
                 std::thread::sleep(CLICK_SETTLE);
-                self.wl.click(req["button"].as_str().unwrap_or("left"))?;
+                self.pointer.click(button)?;
                 if let Some(o) = &self.feedback.overlay {
                     o.click(x, y);
                 }
@@ -579,6 +594,17 @@ impl Server {
     }
 }
 
+fn refusal(takeover: &Takeover) -> Option<String> {
+    if stop_file().exists() {
+        return Some("stopped: the panic file exists".into());
+    }
+    let reason = takeover.reason()?;
+    Some(match takeover.idle() {
+        Some(idle) => format!("paused: {reason}; it resumes after {} s without your input", idle.as_secs()),
+        None => reason.to_owned(),
+    })
+}
+
 /// The agent's window: the most recently focused one on the driven monitor's current workspace,
 /// not Hyprland's active window, which follows the owner around the other monitors. Its frame is in
 /// the monitor's logical space.
@@ -615,6 +641,7 @@ pub fn target<'a>(win: &'a Value, monitor: &Monitor) -> a11y::Target<'a> {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        self.pointer.close();
         if *self.feedback.phase.lock().unwrap() != Phase::Stopped {
             self.feedback.notifier.show(&format!("hyprhands is done with {}", self.monitor.name), "The session ended.", Lasts::For(3000));
         }
@@ -656,11 +683,12 @@ fn action_caption(action: &str, label: &str, class: &str) -> String {
 /// SIGTERM, SIGINT or SIGHUP end the process without running `Drop`, so a signal thread takes the
 /// overlay and the session's notice down at once and then puts the owner's cursor back (which takes
 /// about a second). (A closed stdin, the usual end, runs `Drop` normally.)
-fn restore_on_signal(overlays: Vec<overlay::Remote>, notifier: Notifier, restore: Option<impl Fn() + Send + 'static>) {
+fn restore_on_signal(pointer: Arc<Pointer<VirtualPointer>>, overlays: Vec<overlay::Remote>, notifier: Notifier, restore: Option<impl Fn() + Send + 'static>) {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP]) else { return };
     std::thread::spawn(move || {
         if let Some(sig) = signals.forever().next() {
+            pointer.close();
             for o in &overlays {
                 o.quit();
             }
@@ -712,6 +740,7 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pointer::fake::{Event, FakeWire};
 
     #[test]
     fn env_and_quoting_for_launch_commands() {
@@ -748,6 +777,38 @@ mod tests {
         let caption = action_caption("press", &format!("Copy {token}"), "chromium");
         assert!(!caption.contains(token));
         assert_eq!(caption, "press \u{2018}Copy [redacted]\u{2019}");
+    }
+
+    fn feedback(phase: Phase) -> (Feedback<FakeWire>, FakeWire) {
+        let wire = FakeWire::default();
+        let pointer = Arc::new(Pointer::new(wire.clone()));
+        (Feedback { overlay: None, seat: vec![], notifier: Notifier::default(), monitor: "Virtual-1".into(), phase: Mutex::new(phase), pointer }, wire)
+    }
+
+    fn taken_over(idle: Option<Duration>) -> Mutex<Takeover> {
+        let mut t = Takeover::new(DEFAULT_TOLERANCE, idle);
+        t.baseline((0.0, 0.0));
+        t.cursor_seen((500.0, 0.0), Instant::now());
+        Mutex::new(t)
+    }
+
+    #[test]
+    fn a_takeover_lets_go_of_a_held_button_whether_it_pauses_or_stops() {
+        for idle in [Some(Duration::from_secs(5)), None] {
+            let (fb, wire) = feedback(Phase::Driving);
+            fb.pointer.press(Button::Left).unwrap();
+            fb.sync(&taken_over(idle), None);
+            fb.sync(&taken_over(idle), None);
+            assert_eq!(wire.events(), [Event::Down(Button::Left), Event::Up(Button::Left)]);
+        }
+    }
+
+    #[test]
+    fn a_session_that_was_stopped_before_still_lets_go_when_the_owner_takes_over() {
+        let (fb, wire) = feedback(Phase::Stopped);
+        fb.pointer.press(Button::Left).unwrap();
+        fb.sync(&taken_over(None), None);
+        assert_eq!(wire.events(), [Event::Down(Button::Left), Event::Up(Button::Left)]);
     }
 
     #[test]
