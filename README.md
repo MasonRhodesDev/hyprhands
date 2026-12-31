@@ -19,7 +19,7 @@ person at the desk what it is doing.</sub>
 |---|---|
 | **See** | Capture the screen or a region, sent as raw QOI bytes, never base64. |
 | **Read** | Walk an app's accessibility tree and return it as XML, plus the visible text as lines, so an agent can often skip OCR. |
-| **Act** | Move, click, scroll, press key combos and type any Unicode text, independent of your keyboard layout. |
+| **Act** | Move, click, drag, hold a mouse button, scroll, press key combos and type any Unicode text, independent of your keyboard layout. |
 | **Manage apps** | Launch an app and wait for its window, focus or bring a window, find one by class. |
 | **Work anywhere** | One process per session speaking a small framed protocol on stdio, so `ssh desk hyprhands serve` works the same as running it locally. |
 
@@ -113,6 +113,8 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | `config` | your loaded binds and keyboard options |
 | `find_window` | a window's address by `class` |
 | `move`, `click`, `scroll` | `x`, `y` in the monitor's logical px; `button`, `notches` |
+| `down`, `up` | press a mouse `button` (`left` by default, `right`, `middle`) and keep it down, then let it go; with `x` and `y` the pointer moves there first |
+| `drag` | press a `button` at `from`, move to `to` and let go, both `[x, y]` in the same px; `steps` from 1 to 1000 (default 20) spread over a `duration` of 0 to 10000 ms (default 400) |
 | `key` | a `combo` like `ctrl+shift+t`; `allow_bind` to trigger one of your binds |
 | `type` | any Unicode `text` |
 | `launch`, `spawn` | an `argv`; `launch` waits for its window |
@@ -120,6 +122,8 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | `action` | an AT-SPI action by `name` (`click`, `press`, ...) on the node whose `ref` the tree gave; replies `accepted` |
 
 Every input request takes an optional `caption`, shown on screen while it runs.
+A held button is let go when the session pauses or stops, when the connection drops, and on SIGTERM,
+SIGINT and SIGHUP. An `up` is refused during the pause and fails with "not held" after it.
 `src/proto.rs` and `src/server.rs` are the reference.
 
 ## Themes
@@ -176,7 +180,7 @@ machands stop | resume            refuse all input until resume
 request matches. `launch` and `spawn` take an `app` name with an optional `url` and `args` instead
 of an `argv`. They and `bring` reply once the window is in front, or with an error after 20 seconds.
 `tree` replies with a list of `nodes` instead of XML.
-`screenshot` replies with JPEG or PNG and ignores `region`. There is no `config` or `action`.
+`screenshot` replies with JPEG or PNG and ignores `region`. There is no `config`, `action`, `down`, `up` or `drag`.
 
 Coordinates are logical points of the driven screen. The tree comes back as a flat list of AX
 nodes with ids that `press` (AXPress) and the `ax_*` requests act on, valid for the last two trees.
