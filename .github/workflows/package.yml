@@ -25,3 +25,26 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y lua5.4
       - run: luac5.4 -p macos/machands.lua
       - run: python3 -m unittest discover -v -s tests/macos
+
+  source-checksum:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Compare the pinned checksum with the published source archive
+        run: |
+          source packaging/arch/PKGBUILD
+          archive="$RUNNER_TEMP/source.tar.gz"
+          status=$(curl -sSL --retry 3 -o "$archive" -w '%{http_code}' "${source[0]#*::}")
+          if [ "$status" = 404 ]; then
+            echo "::notice::v$pkgver has no published source archive yet"
+            exit 0
+          fi
+          if [ "$status" != 200 ]; then
+            echo "::error::the source archive answered HTTP $status"
+            exit 1
+          fi
+          actual=$(sha256sum "$archive" | cut -d' ' -f1)
+          if [ "$actual" != "${sha256sums[0]}" ]; then
+            echo "::error::PKGBUILD pins ${sha256sums[0]}, but the v$pkgver archive is $actual"
+            exit 1
+          fi
