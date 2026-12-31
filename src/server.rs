@@ -10,14 +10,16 @@
 use crate::a11y::{self, A11y};
 use crate::config::Config;
 use crate::cursor::RobotCursor;
+use crate::drag::{Drag, Point, Stage};
 use crate::hypr::{self, EventHub, Instance, Monitor};
 use crate::keyboards::{self, Evdev, KeySource};
 use crate::keymap;
 use crate::notify::{Lasts, Notifier};
 use crate::overlay::{self, Overlay};
+use crate::pointer::{Button, CLICK_SETTLE, Pointer, VirtualPointer, Wire};
 use crate::theme::Theme;
 use crate::screentext;
-use crate::takeover::Takeover;
+use crate::takeover::{Outcome, Takeover};
 use crate::wl::Wl;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -30,9 +32,9 @@ pub const DEFAULT_TOLERANCE: f64 = 64.0;
 pub const DEFAULT_RESUME_IDLE: u64 = 5;
 const CURSOR_POLL: Duration = Duration::from_millis(100);
 const LAUNCH_WAIT: Duration = Duration::from_secs(10);
-const CLICK_SETTLE: Duration = Duration::from_millis(20);
 /// Ops that put input on the seat: refused once the owner took over or pressed the panic file.
-const INPUT_OPS: [&str; 10] = ["click", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn", "action"];
+const INPUT_OPS: [&str; 13] = ["click", "down", "up", "drag", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn", "action"];
+const OPS_THAT_NEVER_WARP: [&str; 5] = ["move", "scroll", "down", "up", "drag"];
 
 pub fn stop_file() -> PathBuf {
     hypr::runtime_dir().join("hyprhands-stop")
@@ -58,7 +60,7 @@ enum Phase {
 }
 
 /// Tells the owner when hyprhands is driving, paused for them, or stopped, and why.
-struct Feedback {
+struct Feedback<W> {
     /// The driven monitor's overlay.
     overlay: Option<overlay::Remote>,
     /// The tints on the seat's other monitors.
@@ -66,9 +68,10 @@ struct Feedback {
     notifier: Notifier,
     monitor: String,
     phase: Mutex<Phase>,
+    pointer: Arc<Pointer<W>>,
 }
 
-impl Feedback {
+impl<W: Wire> Feedback<W> {
     fn mode(&self, mode: overlay::Mode, caption: Option<String>) {
         for o in &self.seat {
             o.mode(mode);
@@ -90,6 +93,7 @@ impl Feedback {
     }
 
     fn sync(&self, takeover: &Mutex<Takeover>, cursor: Option<(f64, f64)>) {
+        self.release_if_refused(takeover);
         let mut phase = self.phase.lock().unwrap();
         if *phase == Phase::Stopped {
             return;
@@ -128,6 +132,13 @@ impl Feedback {
         }
     }
 
+    fn release_if_refused(&self, takeover: &Mutex<Takeover>) {
+        let t = takeover.lock().unwrap();
+        if refusal(&t).is_some() {
+            self.pointer.release_all();
+        }
+    }
+
     fn stop(&self, reason: &str) {
         self.mode(overlay::Mode::Stopped, Some(format!("stopped: {reason}")));
         self.notifier.show(&format!("hyprhands stopped on {}", self.monitor), reason, Lasts::For(10_000));
@@ -137,6 +148,7 @@ impl Feedback {
 pub struct Server {
     hypr: Instance,
     wl: Wl,
+    pointer: Arc<Pointer<VirtualPointer>>,
     hub: EventHub,
     monitor: Monitor,
     config: Config,
@@ -152,7 +164,7 @@ pub struct Server {
     _seat: Vec<Overlay>,
     /// Dropped last-but-one: puts the owner's cursor back.
     _cursor: Option<RobotCursor>,
-    feedback: Arc<Feedback>,
+    feedback: Arc<Feedback<VirtualPointer>>,
     keyboards: Arc<AtomicUsize>,
 }
 
@@ -160,6 +172,7 @@ impl Server {
     pub fn start(monitor: Option<&str>, opts: &Options) -> Result<Self> {
         let hypr = Instance::discover()?;
         let wl = Wl::connect()?;
+        let pointer = Arc::new(Pointer::new(wl.virtual_pointer()));
         let hub = EventHub::start(&hypr)?;
         let monitors = hypr::monitors(&hypr)?;
         let monitor = match monitor {
@@ -194,18 +207,20 @@ impl Server {
         let cursor = opts.overlay.then(|| RobotCursor::install(&hypr).ok()).flatten();
         let all: Vec<overlay::Remote> = overlay.iter().chain(&seat).map(Overlay::remote).collect();
         let notifier = Notifier::connect(opts.notify);
-        restore_on_signal(all, notifier.clone(), cursor.as_ref().map(RobotCursor::restorer));
+        restore_on_signal(pointer.clone(), all, notifier.clone(), cursor.as_ref().map(RobotCursor::restorer));
         let feedback = Arc::new(Feedback {
             overlay: overlay.as_ref().map(Overlay::remote),
             seat: seat.iter().map(Overlay::remote).collect(),
             notifier,
             monitor: monitor.name.clone(),
             phase: Mutex::new(Phase::Driving),
+            pointer: pointer.clone(),
         });
         feedback.driving();
         let server = Self {
             hypr,
             wl,
+            pointer,
             hub,
             monitor,
             config,
@@ -241,9 +256,10 @@ impl Server {
         });
         let (hypr, seat, fb) = (self.hypr.clone(), self.takeover.clone(), self.feedback.clone());
         std::thread::spawn(move || loop {
+            let asked = Instant::now();
             let cursor = hypr.cursor().ok();
             if let Some(pos) = cursor {
-                seat.lock().unwrap().cursor_seen(pos, Instant::now());
+                seat.lock().unwrap().cursor_seen(pos, asked);
             }
             fb.sync(&seat, cursor);
             std::thread::sleep(CURSOR_POLL);
@@ -269,15 +285,16 @@ impl Server {
     }
 
     fn refused(&self) -> Option<String> {
-        if stop_file().exists() {
-            return Some("stopped: the panic file exists".into());
+        if self.pointer.is_closed() {
+            return Some("the session is ending".into());
         }
-        let t = self.takeover.lock().unwrap();
-        let reason = t.reason()?;
-        Some(match t.idle() {
-            Some(idle) => format!("paused: {reason}; it resumes after {} s without your input", idle.as_secs()),
-            None => reason.to_owned(),
-        })
+        refusal(&self.takeover.lock().unwrap())
+    }
+
+    fn ensure_driving(&self) -> Result<()> {
+        let Some(reason) = self.refused() else { return Ok(()) };
+        self.pointer.release_all();
+        bail!("refused: {reason}")
     }
 
     fn paused(&self) -> bool {
@@ -311,16 +328,17 @@ impl Server {
     pub fn handle(&mut self, req: &Value) -> Result<(Value, Option<Vec<u8>>)> {
         let op = req["op"].as_str().ok_or_else(|| anyhow!("request without an op"))?;
         if INPUT_OPS.contains(&op) {
-            if let Some(reason) = self.refused() {
-                bail!("refused: {reason}");
-            }
-            self.takeover.lock().unwrap().begin();
-            if let Some(o) = &self.feedback.overlay {
-                o.caption(req["caption"].as_str().map_or_else(|| describe(op, req), str::to_owned));
-            }
-            let result = self.input(op, req);
-            let cursor = self.hypr.cursor().ok();
-            self.takeover.lock().unwrap().end(cursor, Instant::now());
+            self.ensure_driving()?;
+            let found_at = self.pointer.is_holding().then(|| self.hypr.cursor().ok()).flatten();
+            self.takeover.lock().unwrap().begin(found_at, Instant::now());
+            let result = self.ensure_driving().and_then(|()| {
+                if let Some(o) = &self.feedback.overlay {
+                    o.caption(req["caption"].as_str().map_or_else(|| describe(op, req), str::to_owned));
+                }
+                self.input(op, req)
+            });
+            let outcome = Outcome { cursor: self.hypr.cursor().ok(), held: self.pointer.is_holding(), may_warp: !OPS_THAT_NEVER_WARP.contains(&op) };
+            self.takeover.lock().unwrap().end(outcome, Instant::now());
             return result.map(|v| (v, None));
         }
         match op {
@@ -437,6 +455,24 @@ impl Server {
         self.hypr.move_cursor(gx, gy)
     }
 
+    fn approach(&self, at: Option<Point>) -> Result<()> {
+        if let Some((x, y)) = at {
+            self.move_to(x, y)?;
+            std::thread::sleep(CLICK_SETTLE);
+            self.ensure_driving()?;
+        }
+        Ok(())
+    }
+
+    fn drag(&self, drag: &Drag) -> Result<()> {
+        self.pointer.ensure_free(drag.button)?;
+        let mut stage = DragStage { server: self, cursor: self.hypr.cursor()?, started: Instant::now() };
+        if let Some(o) = &self.feedback.overlay {
+            o.jump(drag.from, drag.to);
+        }
+        drag.run(&self.pointer, &mut stage)
+    }
+
     fn focus_agent_window(&self) -> Result<()> {
         if let Some(w) = self.window()?
             && let Some(addr) = w["address"].as_str()
@@ -468,14 +504,33 @@ impl Server {
         match op {
             "move" => self.move_to(Self::arg_f64(req, "x")?, Self::arg_f64(req, "y")?)?,
             "click" => {
+                let button = Button::parse(req)?;
                 let (x, y) = (Self::arg_f64(req, "x")?, Self::arg_f64(req, "y")?);
-                self.move_to(x, y)?;
-                std::thread::sleep(CLICK_SETTLE);
-                self.wl.click(req["button"].as_str().unwrap_or("left"))?;
+                self.pointer.ensure_free(button)?;
+                self.approach(Some((x, y)))?;
+                self.pointer.click(button)?;
                 if let Some(o) = &self.feedback.overlay {
                     o.click(x, y);
                 }
             }
+            "down" => {
+                let (button, at) = (Button::parse(req)?, optional_point(req)?);
+                self.pointer.ensure_free(button)?;
+                self.approach(at)?;
+                self.pointer.press(button)?;
+                self.ensure_driving()?;
+                if let (Some(o), Ok(cursor)) = (&self.feedback.overlay, self.hypr.cursor()) {
+                    let (x, y) = self.to_local(cursor);
+                    o.click(x, y);
+                }
+            }
+            "up" => {
+                let (button, at) = (Button::parse(req)?, optional_point(req)?);
+                self.pointer.ensure_held(button)?;
+                self.approach(at)?;
+                self.pointer.release(button)?;
+            }
+            "drag" => self.drag(&Drag::parse(req)?)?,
             "scroll" => {
                 if let (Some(x), Some(y)) = (req["x"].as_f64(), req["y"].as_f64()) {
                     self.move_to(x, y)?;
@@ -579,6 +634,59 @@ impl Server {
     }
 }
 
+struct DragStage<'a> {
+    server: &'a Server,
+    cursor: Point,
+    started: Instant,
+}
+
+impl Stage for DragStage<'_> {
+    fn place(&mut self, (x, y): Point) -> Result<()> {
+        let (gx, gy) = self.server.to_global(x, y);
+        self.server.hypr.move_cursor(gx, gy)?;
+        self.cursor = self.server.hypr.cursor()?;
+        Ok(())
+    }
+
+    fn check(&mut self) -> Result<()> {
+        let left_at = std::mem::replace(&mut self.cursor, self.server.hypr.cursor()?);
+        self.server.takeover.lock().unwrap().hand_moved(left_at, self.cursor, Instant::now());
+        self.server.ensure_driving()
+    }
+
+    fn ripple(&mut self, (x, y): Point) {
+        if let Some(o) = &self.server.feedback.overlay {
+            o.click(x, y);
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn sleep(&mut self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
+fn optional_point(req: &Value) -> Result<Option<Point>> {
+    if req["x"].is_null() && req["y"].is_null() {
+        return Ok(None);
+    }
+    Ok(Some((Server::arg_f64(req, "x")?, Server::arg_f64(req, "y")?)))
+}
+
+fn refusal(takeover: &Takeover) -> Option<String> {
+    if stop_file().exists() {
+        return Some("stopped: the panic file exists".into());
+    }
+    let reason = takeover.reason()?;
+    Some(match takeover.idle() {
+        Some(idle) => format!("paused: {reason}; it resumes after {} s without your input", idle.as_secs()),
+        None => reason.to_owned(),
+    })
+}
+
 /// The agent's window: the most recently focused one on the driven monitor's current workspace,
 /// not Hyprland's active window, which follows the owner around the other monitors. Its frame is in
 /// the monitor's logical space.
@@ -615,6 +723,7 @@ pub fn target<'a>(win: &'a Value, monitor: &Monitor) -> a11y::Target<'a> {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        self.pointer.close();
         if *self.feedback.phase.lock().unwrap() != Phase::Stopped {
             self.feedback.notifier.show(&format!("hyprhands is done with {}", self.monitor.name), "The session ended.", Lasts::For(3000));
         }
@@ -624,9 +733,17 @@ impl Drop for Server {
 /// What the caption says an input op is doing, when the client gave none: the op and its
 /// arguments, short. Typed text is shown (the owner is watching it land anyway), cut to a line.
 fn describe(op: &str, req: &Value) -> String {
-    let num = |k: &str| req[k].as_f64().map_or_else(|| "?".into(), |v| format!("{v:.0}"));
+    let px = |v: &Value| v.as_f64().map_or_else(|| "?".into(), |v| format!("{v:.0}"));
+    let num = |k: &str| px(&req[k]);
+    let button = req["button"].as_str().filter(|b| *b != "left").map_or(String::new(), |b| format!(" ({b})"));
+    let stays_put = req["x"].is_null() && req["y"].is_null();
     match op {
-        "click" => format!("click {}, {}{}", num("x"), num("y"), req["button"].as_str().filter(|b| *b != "left").map_or(String::new(), |b| format!(" ({b})"))),
+        "click" => format!("click {}, {}{button}", num("x"), num("y")),
+        "down" if stays_put => format!("hold the button{button}"),
+        "down" => format!("hold {}, {}{button}", num("x"), num("y")),
+        "up" if stays_put => format!("release the button{button}"),
+        "up" => format!("release at {}, {}{button}", num("x"), num("y")),
+        "drag" => format!("drag {}, {} to {}, {}{button}", px(&req["from"][0]), px(&req["from"][1]), px(&req["to"][0]), px(&req["to"][1])),
         "move" => format!("move to {}, {}", num("x"), num("y")),
         "scroll" => {
             let n = req["notches"].as_i64().unwrap_or(0);
@@ -656,11 +773,12 @@ fn action_caption(action: &str, label: &str, class: &str) -> String {
 /// SIGTERM, SIGINT or SIGHUP end the process without running `Drop`, so a signal thread takes the
 /// overlay and the session's notice down at once and then puts the owner's cursor back (which takes
 /// about a second). (A closed stdin, the usual end, runs `Drop` normally.)
-fn restore_on_signal(overlays: Vec<overlay::Remote>, notifier: Notifier, restore: Option<impl Fn() + Send + 'static>) {
+fn restore_on_signal(pointer: Arc<Pointer<VirtualPointer>>, overlays: Vec<overlay::Remote>, notifier: Notifier, restore: Option<impl Fn() + Send + 'static>) {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP]) else { return };
     std::thread::spawn(move || {
         if let Some(sig) = signals.forever().next() {
+            pointer.close();
             for o in &overlays {
                 o.quit();
             }
@@ -712,6 +830,7 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pointer::fake::{Event, FakeWire};
 
     #[test]
     fn env_and_quoting_for_launch_commands() {
@@ -736,6 +855,38 @@ mod tests {
     }
 
     #[test]
+    fn a_hold_and_its_release_say_where_and_with_which_button() {
+        assert_eq!(describe("down", &json!({"x": 10, "y": 20})), "hold 10, 20");
+        assert_eq!(describe("down", &json!({"x": 10, "y": 20, "button": "right"})), "hold 10, 20 (right)");
+        assert_eq!(describe("down", &json!({})), "hold the button");
+        assert_eq!(describe("up", &json!({"x": 10, "y": 20, "button": "left"})), "release at 10, 20");
+        assert_eq!(describe("up", &json!({"button": "middle"})), "release the button (middle)");
+    }
+
+    #[test]
+    fn a_drag_caption_names_both_ends() {
+        assert_eq!(describe("drag", &json!({"from": [10, 20], "to": [30.4, 40]})), "drag 10, 20 to 30, 40");
+        assert_eq!(describe("drag", &json!({"from": [10, 20], "to": [30, 40], "button": "right"})), "drag 10, 20 to 30, 40 (right)");
+        assert_eq!(describe("drag", &json!({"from": [10, 20]})), "drag 10, 20 to ?, ?");
+    }
+
+    #[test]
+    fn a_hold_takes_both_coordinates_or_none() {
+        assert_eq!(optional_point(&json!({})).unwrap(), None);
+        assert_eq!(optional_point(&json!({"x": 10, "y": 20.5})).unwrap(), Some((10.0, 20.5)));
+        for wrong in [json!({"x": 10}), json!({"y": 20}), json!({"x": "10", "y": 20}), json!({"x": 10, "y": [20]})] {
+            assert!(optional_point(&wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn holding_a_button_is_input_the_owner_can_stop() {
+        assert!(INPUT_OPS.contains(&"down"));
+        assert!(INPUT_OPS.contains(&"up"));
+        assert!(INPUT_OPS.contains(&"drag"));
+    }
+
+    #[test]
     fn an_action_caption_names_the_element_or_its_app() {
         assert_eq!(action_caption("press", "New Tab", "chromium"), "press \u{2018}New Tab\u{2019}");
         assert_eq!(action_caption("press", " ", "chromium"), "press in chromium");
@@ -748,6 +899,38 @@ mod tests {
         let caption = action_caption("press", &format!("Copy {token}"), "chromium");
         assert!(!caption.contains(token));
         assert_eq!(caption, "press \u{2018}Copy [redacted]\u{2019}");
+    }
+
+    fn feedback(phase: Phase) -> (Feedback<FakeWire>, FakeWire) {
+        let wire = FakeWire::default();
+        let pointer = Arc::new(Pointer::new(wire.clone()));
+        (Feedback { overlay: None, seat: vec![], notifier: Notifier::default(), monitor: "Virtual-1".into(), phase: Mutex::new(phase), pointer }, wire)
+    }
+
+    fn taken_over(idle: Option<Duration>) -> Mutex<Takeover> {
+        let mut t = Takeover::new(DEFAULT_TOLERANCE, idle);
+        t.baseline((0.0, 0.0));
+        t.cursor_seen((500.0, 0.0), Instant::now());
+        Mutex::new(t)
+    }
+
+    #[test]
+    fn a_takeover_lets_go_of_a_held_button_whether_it_pauses_or_stops() {
+        for idle in [Some(Duration::from_secs(5)), None] {
+            let (fb, wire) = feedback(Phase::Driving);
+            fb.pointer.press(Button::Left).unwrap();
+            fb.sync(&taken_over(idle), None);
+            fb.sync(&taken_over(idle), None);
+            assert_eq!(wire.events(), [Event::Down(Button::Left), Event::Up(Button::Left)]);
+        }
+    }
+
+    #[test]
+    fn a_session_that_was_stopped_before_still_lets_go_when_the_owner_takes_over() {
+        let (fb, wire) = feedback(Phase::Stopped);
+        fb.pointer.press(Button::Left).unwrap();
+        fb.sync(&taken_over(None), None);
+        assert_eq!(wire.events(), [Event::Down(Button::Left), Event::Up(Button::Left)]);
     }
 
     #[test]

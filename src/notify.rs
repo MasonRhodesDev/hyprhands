@@ -23,7 +23,7 @@ pub enum Lasts {
     For(i32),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Notifier {
     conn: Option<zbus::Connection>,
     /// The notice to replace, so a session is one notification however often it changes.

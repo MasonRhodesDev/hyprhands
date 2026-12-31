@@ -10,12 +10,14 @@
 mod a11y;
 mod config;
 mod hypr;
+mod drag;
 mod draw;
 mod keyboards;
 mod keymap;
 mod cursor;
 mod notify;
 mod overlay;
+mod pointer;
 mod proto;
 mod redact;
 mod screentext;
