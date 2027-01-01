@@ -634,6 +634,51 @@ local function wholePixels(req)
   return math.tointeger(v) or error('"pixels" is ' .. shown(v) .. ", and the Mac scrolls whole px only")
 end
 
+local function placeOf(s, address)
+  local id, bounds = tonumber(address), nil
+  for _, w in ipairs(hs.window.list(true)) do
+    if w.kCGWindowNumber == id then bounds = w.kCGWindowBounds end
+  end
+  if not bounds then
+    if not hs.window.get(id) then error("no window " .. tostring(address)) end
+    error("window " .. tostring(address) .. " is minimized, hidden or on another Space")
+  end
+  local screen = s.screen:fullFrame()
+  local x, y = toLocal(s.screen, bounds.X, bounds.Y)
+  local left, top = math.ceil(math.max(x, 0)), math.ceil(math.max(y, 0))
+  local right, bottom = math.floor(math.min(x + bounds.Width, screen.w)), math.floor(math.min(y + bounds.Height, screen.h))
+  if left >= right or top >= bottom then error("no part of window " .. tostring(address) .. " is on " .. s.screen:name()) end
+  return {
+    address = string.format("%d", id), frame = { x, y, bounds.Width, bounds.Height },
+    visible = { left, top, right - left, bottom - top },
+  }
+end
+
+local function isInWindow(req)
+  if req.origin ~= nil and req.origin ~= "monitor" and req.origin ~= "window" then wrong(req, "origin", '"monitor" or "window"') end
+  if req.address ~= nil and req.origin ~= "window" then error('a point in the window with an "address" needs "origin": "window"') end
+  return req.origin == "window"
+end
+
+local function frontAddress()
+  local w = frontWindow()
+  return w and w:id() or error("there is no front window to point in")
+end
+
+local function pointOnScreen(s, req, optional)
+  local inWindow = isInWindow(req)
+  if optional and req.x == nil and req.y == nil then return nil end
+  local x, y = number(req.x, "x"), number(req.y, "y")
+  if not inWindow then return x, y end
+  local place = placeOf(s, req.address == nil and frontAddress() or req.address)
+  local left, top, width, height = table.unpack(place.visible)
+  local onX, onY = place.frame[1] + x, place.frame[2] + y
+  if not (onX >= left and onX < left + width and onY >= top and onY < top + height) then
+    error(string.format("%s, %s is outside the visible part of the %sx%s window", shown(x), shown(y), shown(place.frame[3]), shown(place.frame[4])))
+  end
+  return onX, onY
+end
+
 local STRICT_AMOUNTS = {
   notches = function(req) return whole(req, "notches", -1000, 1000) end,
   pixels = wholePixels,
@@ -1230,14 +1275,18 @@ function ops.click(req)
   local s = session(req)
   refuseInput(s)
   local count = math.min(MAX_CLICKS, math.max(1, math.floor(tonumber(req.count) or 1)))
-  click(s, number(req.x, "x"), number(req.y, "y"), req.button == "right" and "right" or "left", count)
+  local button = req.button == nil and "left" or req.button
+  if button ~= "left" and button ~= "right" then wrong(req, "button", '"left" or "right"') end
+  local x, y = pointOnScreen(s, req)
+  click(s, x, y, button, count)
   return {}
 end
 
 function ops.move(req)
   local s = session(req)
   refuseInput(s)
-  local x, y = number(req.x, "x"), number(req.y, "y")
+  if req.steps ~= nil or req.duration ~= nil then error('the pointer of a Mac jumps, so move takes no "steps" or "duration"') end
+  local x, y = pointOnScreen(s, req)
   aimed(s, x, y)
   post(mouseEvent(types.mouseMoved, toGlobal(s.screen, x, y)))
   return {}
@@ -1266,8 +1315,8 @@ function ops.scroll(req)
   local s = session(req)
   refuseInput(s)
   local scroll = parseScroll(req)
-  if req.x ~= nil or req.y ~= nil then
-    local x, y = number(req.x, "x"), number(req.y, "y")
+  local x, y = pointOnScreen(s, req, true)
+  if x then
     aimed(s, x, y)
     post(mouseEvent(types.mouseMoved, toGlobal(s.screen, x, y)))
   end
@@ -1526,9 +1575,15 @@ function ops.doctor()
   }
 end
 
+local function pointCaption(verb)
+  return function(r)
+    return string.format("%s %.0f, %.0f%s", verb, tonumber(r.x) or 0, tonumber(r.y) or 0, r.origin == "window" and " in the window" or "")
+  end
+end
+
 local CAPTIONS = {
-  click = function(r) return string.format("click %.0f, %.0f", tonumber(r.x) or 0, tonumber(r.y) or 0) end,
-  move = function(r) return string.format("move to %.0f, %.0f", tonumber(r.x) or 0, tonumber(r.y) or 0) end,
+  click = pointCaption("click"),
+  move = pointCaption("move to"),
   key = function(r) return "key " .. tostring(r.combo) end,
   type = function(r) return string.format("type %d characters", type(r.text) == "string" and (utf8.len(r.text) or 0) or 0) end,
   scroll = scrollCaption,

@@ -1906,6 +1906,125 @@ class FlickTest(MacTest):
         self.assertEqual(self.events(), [])
 
 
+class OriginTest(MacTest):
+    POINTERS = [("click", {}), ("move", {}), ("scroll", {"notches": 1}), ("scroll", {"pixels": 9, "flick": True, "duration": 20})]
+
+    def on(self, screen=None):
+        return self.mac.raw({"op": "hello", "monitor": screen})["session"]
+
+    def landed(self, session, op, **args):
+        before = len(self.mac.posted())
+        reply = self.finish(self.send(session, op, **args))
+        self.assertTrue(reply["ok"], reply)
+        points = [e["point"] for e in self.mac.posted()[before:] if "point" in e]
+        self.assertTrue(all(point == points[0] for point in points), points)
+        return points[0]
+
+    def refusal(self, session, op, **args):
+        before = self.mac.posted()
+        reply = self.finish(self.send(session, op, **args))
+        self.assertFalse(reply["ok"], reply)
+        self.assertEqual(self.mac.posted(), before)
+        return reply["error"]
+
+    def test_a_point_counts_from_the_window_with_the_address(self):
+        first, second = self.on(), self.on("Second")
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                for session, address, x, y, point in (
+                    (first, "501", 10, 20.5, [110, 220.5]), (first, 501, 0, 0, [100, 200]), (first, "501", 799.5, 599.5, [899.5, 799.5]),
+                    (first, "502", 100.5, 0.5, [0, 650]), (first, "502", 500, 250, [399.5, 899.5]), (second, "503", 10, 20, [1550, 20]),
+                ):
+                    self.assertEqual(self.landed(session, op, origin="window", address=address, x=x, y=y, **args), point)
+
+    def test_a_point_counts_from_the_front_window_without_an_address(self):
+        session = self.on()
+        self.mac.set("focused", 501)
+        address = self.send(session, "state")["window"]["address"]
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                self.assertEqual(self.landed(session, op, origin="window", x=10, y=20, **args), [110, 220])
+                self.assertEqual(self.landed(session, op, origin="window", address=address, x=10, y=20, **args), [110, 220])
+
+    def test_a_point_counts_from_the_screen_unless_the_request_says_window(self):
+        first, second = self.on(), self.on("Second")
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                for origin in ({}, {"origin": None, "address": None}, {"origin": "monitor"}):
+                    self.assertEqual(self.landed(first, op, x=10, y=20, **origin, **args), [10, 20])
+                    self.assertEqual(self.landed(second, op, x=10, y=20, **origin, **args), [1450, -80])
+
+    def test_a_point_outside_the_visible_part_is_refused_with_the_window_size(self):
+        session = self.on()
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                for address, x, y, text in (
+                    ("501", -1, 20, "-1, 20 is outside the visible part of the 800x600 window"),
+                    ("501", 800, 20, "800, 20 is outside the visible part of the 800x600 window"),
+                    ("501", 10, -0.5, "10, -0.5 is outside the visible part of the 800x600 window"),
+                    ("501", 10, 600, "10, 600 is outside the visible part of the 800x600 window"),
+                    ("502", 99, 20, "99, 20 is outside the visible part of the 501x400 window"),
+                    ("502", 200, 251, "200, 251 is outside the visible part of the 501x400 window"),
+                ):
+                    self.assertEqual(self.refusal(session, op, origin="window", address=address, x=x, y=y, **args), text)
+
+    def test_a_window_that_cannot_be_pointed_into_is_refused_with_the_reason(self):
+        first, second = self.on(), self.on("Second")
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                for session, address, text in (
+                    (first, "999", "no window 999"), (first, "Whole", "no window Whole"), (first, "", "no window "),
+                    (first, "504", "window 504 is minimized, hidden or on another Space"),
+                    (first, "503", "no part of window 503 is on Screen"), (second, "501", "no part of window 501 is on Second"),
+                ):
+                    self.assertEqual(self.refusal(session, op, origin="window", address=address, x=10, y=20, **args), text)
+                self.assertIn("no front window", self.refusal(first, op, origin="window", x=10, y=20, **args))
+
+    def test_an_origin_or_an_address_that_would_be_ignored_is_an_error(self):
+        session = self.on()
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                for wrong, text in (
+                    ({"origin": "screen"}, '"origin" is "screen", not "monitor" or "window"'), ({"origin": 1}, '"origin" is 1, not "monitor" or "window"'),
+                    ({"address": "501"}, 'needs "origin": "window"'), ({"origin": "monitor", "address": "501"}, 'needs "origin": "window"'),
+                ):
+                    self.assertIn(text, self.refusal(session, op, x=10, y=20, **wrong, **args))
+                    if op == "scroll":
+                        self.assertIn(text, self.refusal(session, op, **wrong, **args))
+
+    def test_a_scroll_without_a_point_leaves_the_pointer_where_it_is(self):
+        self.assertTrue(self.send(self.on(), "scroll", notches=1, origin="window")["ok"])
+        self.assertEqual([(e["kind"], e["offsets"]) for e in self.mac.posted()], [("scrollWheel", [0, -3])])
+
+    def test_the_owner_reads_that_a_point_is_in_the_window(self):
+        session = self.on()
+        for op, args, caption in (
+            ("click", {"origin": "window", "address": "501"}, "click 10, 20 in the window"), ("click", {}, "click 10, 20"),
+            ("move", {"origin": "window", "address": "501"}, "move to 10, 20 in the window"), ("move", {"origin": "monitor"}, "move to 10, 20"),
+        ):
+            with self.subTest(op=op, **args):
+                self.assertTrue(self.send(session, op, x=10, y=20, **args)["ok"])
+                self.assertEqual(self.mac.do("look")["captions"], ["machands: " + caption])
+
+    def test_a_button_the_mac_does_not_have_is_not_a_left_click(self):
+        session = self.on()
+        for button, text in (("middle", '"middle"'), ("Right", '"Right"'), (2, "2"), (False, "false")):
+            with self.subTest(button):
+                self.assertEqual(self.refusal(session, "click", x=10, y=20, button=button), '"button" is %s, not "left" or "right"' % text)
+        for button, kind in ((None, "leftMouseDown"), ("left", "leftMouseDown"), ("right", "rightMouseDown")):
+            with self.subTest(button):
+                before = len(self.mac.posted())
+                self.assertTrue(self.send(session, "click", x=10, y=20, button=button)["ok"])
+                self.assertEqual([e["kind"] for e in self.mac.posted()[before:] if e["kind"].endswith("Down")], [kind])
+
+    def test_a_move_that_should_travel_is_refused(self):
+        session = self.on()
+        for travel in ({"steps": 5}, {"duration": 100}, {"steps": 5, "duration": 100}):
+            with self.subTest(travel):
+                self.assertIn("jumps", self.refusal(session, "move", x=10, y=20, **travel))
+        self.assertEqual(self.landed(session, "move", x=10, y=20, steps=None, duration=None), [10, 20])
+
+
 class PasswordFieldTest(MacTest):
     PASSWORD = "AXSecureTextField"
 
