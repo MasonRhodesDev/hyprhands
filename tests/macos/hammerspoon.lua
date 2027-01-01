@@ -84,19 +84,26 @@ function json.decode(s)
   return value
 end
 
-function json.encode(value)
+local function encoded(value)
   if type(value) == "string" then
     return '"' .. string.gsub(value, '[%c"\\]', function(c) return string.format("\\u%04x", string.byte(c)) end) .. '"'
+  elseif type(value) == "number" then
+    return tostring(math.tointeger(value) or value)
   elseif type(value) ~= "table" then
     return tostring(value)
   end
   local parts = {}
   if next(value) == nil or #value > 0 then
-    for _, item in ipairs(value) do parts[#parts + 1] = json.encode(item) end
+    for _, item in ipairs(value) do parts[#parts + 1] = encoded(item) end
     return "[" .. table.concat(parts, ",") .. "]"
   end
-  for k, item in pairs(value) do parts[#parts + 1] = json.encode(tostring(k)) .. ":" .. json.encode(item) end
+  for k, item in pairs(value) do parts[#parts + 1] = encoded(tostring(k)) .. ":" .. encoded(item) end
   return "{" .. table.concat(parts, ",") .. "}"
+end
+
+function json.encode(value)
+  if type(value) ~= "table" then error("incorrect type '" .. type(value) .. "' for argument 1 (expected table)") end
+  return encoded(value)
 end
 
 local function after(delay, fn)
@@ -235,6 +242,7 @@ function eventMethods:setUnicodeString(text) self.text, self.flags = text, {} re
 function eventMethods:post()
   posted[#posted + 1] = {
     kind = self.kind, key = self.key, text = self.text, at = mac.clock, secure = mac.secure,
+    point = self.point and { self.point.x, self.point.y }, offsets = self.offsets, unit = self.unit,
     flags = sorted(self.flags), tag = self.props.eventSourceUserData, pid = front.pid, window = front.window.number, panel = mac.panel,
     busy = mac.clock < front.busyUntil,
   }
@@ -334,11 +342,49 @@ setmetatable(appElement.attributes, { __index = function(_, name)
   if name == "AXFocusedWindow" and not mac.windowless then return front.window end
 end })
 
-local screen = {}
-function screen:fullFrame() return { x = 0, y = 0, w = 1440, h = 900 } end
-function screen:currentMode() return { scale = 2 } end
-function screen:name() return "Screen" end
-function screen:id() return 1 end
+local function integerPart(value) return value < 0 and math.ceil(value) or math.floor(value) end
+
+local function newImage(width, height, shows)
+  local image = {}
+  function image:bitmapRepresentation(size) return newImage(size.w, size.h, shows) end
+  function image:saveToFile(path, _, kind)
+    if kind ~= "png" and kind ~= "jpeg" then error("hs.image:saveToFile:: invalid file type specified") end
+    local file = assert(io.open(path, "w"))
+    file:write(string.format("%s %gx%g of %s", kind, width, height, shows))
+    return file:close()
+  end
+  return image
+end
+
+local function overlayShown()
+  for canvas in pairs(frames) do if not canvas.hidden then return true end end
+  return false
+end
+
+local function newScreen(id, name, frame, scale)
+  local screen = {}
+  function screen:fullFrame() return { x = frame[1], y = frame[2], w = frame[3], h = frame[4] } end
+  function screen:currentMode() return { scale = scale } end
+  function screen:name() return name end
+  function screen:id() return id end
+  function screen:snapshot(rect)
+    if mac.asleep then return nil end
+    local area = { 0.0, 0.0, frame[3], frame[4] }
+    if rect then
+      local asked, whole = { rect.x or -1, rect.y or -1, rect.w or -1, rect.h or -1 }, false
+      for _, value in ipairs(asked) do whole = whole or integerPart(value) == -1 end
+      if not whole and asked[3] > 0 and asked[4] > 0 then area = asked end
+    end
+    local shows = string.format("%s %g,%g %gx%g", name, area[1], area[2], area[3], area[4])
+    return newImage(area[3] * scale, area[4] * scale, shows .. (overlayShown() and " with the overlay" or ""))
+  end
+  return screen
+end
+
+local screens = {
+  newScreen(1, "Screen", { 0.0, 0.0, 1440.0, 900.0 }, 2),
+  newScreen(2, "Second", { 1440.0, -100.0, 1280.0, 720.0 }, 1),
+}
 
 local app = {}
 function app:name() return front.name end
@@ -347,6 +393,32 @@ function app:bundleID() return "app.example" end
 function app:pid() return front.pid end
 function app:focusedWindow() return nil end
 function app:mainWindow() return nil end
+
+local desktop = {
+  { id = 501, app = "Notes", title = "Whole", frame = { 100.0, 200.0, 800.0, 600.0 } },
+  { id = 502, app = "Maps", title = "Cut", frame = { -100.5, 649.5, 501.0, 400.0 } },
+  { id = 503, app = "Mail", title = "Elsewhere", frame = { 1540.0, 0.0, 600.0, 400.0 } },
+  { id = 504, app = "Music", title = "Minimized", frame = { 300.0, 300.0, 400.0, 300.0 }, unlisted = true },
+}
+
+local function desktopWindow(wanted)
+  for _, w in ipairs(desktop) do
+    if w.id == wanted or w.title == wanted then
+      return {
+        id = function() return w.id end,
+        title = function() return w.title end,
+        frame = function() return { x = w.frame[1], y = w.frame[2], w = w.frame[3], h = w.frame[4] } end,
+        application = function()
+          return { name = function() return w.app end, bundleID = function() return "app." .. w.app end, pid = function() return w.id end }
+        end,
+      }
+    end
+  end
+end
+
+local function eachListed(visit)
+  for _, w in ipairs(desktop) do if not w.unlisted then visit(w) end end
+end
 
 local markers = {}
 
@@ -360,7 +432,11 @@ local function newCanvas(frame)
     after(mac.helperAfter or 0.01, function() if not rawget(canvas, "gone") then markers[canvas] = marker end end)
     function canvas:show() return self end
   end
-  if frame.w == 1440 then frames[canvas] = true end
+  if frame.w > 1000 then
+    frames[canvas], canvas.hidden = true, false
+    function canvas:hide() self.hidden, mac.hides = true, (mac.hides or 0) + 1 end
+    function canvas:show() self.hidden = false end
+  end
   function canvas:delete() frames[canvas], markers[canvas], canvas.gone = nil, nil, true end
   return setmetatable(canvas, {
     __index = function(_, name) if type(name) == "string" then return function() end end end,
@@ -450,7 +526,7 @@ hs = {
     end,
   },
   mouse = { absolutePosition = function() return mac.pointer or { x = 700, y = 400 } end },
-  screen = { mainScreen = function() return screen end, allScreens = function() return { screen } end },
+  screen = { mainScreen = function() return screens[1] end, allScreens = function() return screens end },
   canvas = { windowLevels = { screenSaver = 1 }, new = newCanvas },
   task = { new = function(_, finished) return { start = function() openApp(finished) end } end },
   keycodes = { map = keyMap },
@@ -458,6 +534,12 @@ hs = {
     list = function()
       if not select(2, coroutine.running()) then return { false } end
       local out = {}
+      eachListed(function(w)
+        out[#out + 1] = {
+          kCGWindowOwnerPID = w.id, kCGWindowNumber = w.id,
+          kCGWindowBounds = { X = w.frame[1], Y = w.frame[2], Width = w.frame[3], Height = w.frame[4] },
+        }
+      end)
       for _, marker in pairs(markers) do out[#out + 1] = marker end
       for _, size in ipairs(mac.olderOwnWindows or {}) do
         out[#out + 1] = {
@@ -466,9 +548,14 @@ hs = {
       end
       return out
     end,
-    focusedWindow = function() return nil end,
+    focusedWindow = function() return mac.focused and desktopWindow(mac.focused) end,
+    orderedWindows = function()
+      local out = {}
+      eachListed(function(w) out[#out + 1] = desktopWindow(w.id) end)
+      return out
+    end,
     get = function(id)
-      if id ~= 77 then return nil end
+      if id ~= 77 then return desktopWindow(id) end
       return { application = function() return app end, focus = function() after(mac.bringAfter or 0, showNamed) end }
     end,
   },
@@ -505,7 +592,11 @@ hs = {
         local kind = MODIFIERS[key] and "flagsChanged" or isDown and "keyDown" or "keyUp"
         return newEvent(kind, { key = key, flags = set(mods) })
       end,
-      newScrollEvent = function() return newEvent("scrollWheel") end,
+      newScrollEvent = function(offsets, _, unit)
+        return newEvent("scrollWheel", {
+          offsets = { math.tointeger(offsets[1]) or 0, math.tointeger(offsets[2]) or 0 }, unit = unit == "pixel" and "pixel" or "line",
+        })
+      end,
     },
   },
 }
@@ -533,6 +624,10 @@ end
 function commands.call(body) return Machands.call(body) end
 function commands.advance(seconds) advance(seconds) end
 function commands.clock() return mac.clock end
+function commands.set_clock_back(seconds)
+  mac.clock = mac.clock - seconds
+  for _, timer in ipairs(timers) do timer.at = timer.at - seconds end
+end
 function commands.set(name, value) mac[name] = value end
 function commands.front()
   return { landed = front.landed, asked = front.asked, longestWait = front.longestWait, panelWaits = front.panelWaits, pid = front.pid, switched = front.switched }
@@ -573,9 +668,12 @@ function commands.owner(kind, x, y, mods)
 end
 
 function commands.look()
-  local shown = 0
-  for _ in pairs(frames) do shown = shown + 1 end
-  return { posted = posted, frames = shown, field = field.attributes.AXValue, down = sorted(down), processTimeout = mac.processTimeout }
+  local shown, captions = 0, {}
+  for canvas in pairs(frames) do
+    shown = shown + 1
+    captions[shown] = canvas[4].text
+  end
+  return { posted = posted, frames = shown, captions = captions, hides = mac.hides or 0, field = field.attributes.AXValue, down = sorted(down), processTimeout = mac.processTimeout }
 end
 
 for line in io.lines() do

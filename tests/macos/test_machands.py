@@ -1,7 +1,9 @@
+import base64
 import importlib.machinery
 import importlib.util
 import io
 import json
+import math
 import os
 import pty
 import select
@@ -30,8 +32,12 @@ _loader.exec_module(machands)
 
 class Mac:
     def __init__(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.home.name, ".local/state/machands")
+        self.state_dir.mkdir(parents=True)
         self.lua = subprocess.Popen(
-            [LUA, str(HERE / "hammerspoon.lua")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8"
+            [LUA, str(HERE / "hammerspoon.lua")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
+            env=dict(os.environ, HOME=self.home.name),
         )
         self.at_time = []
         self.reload()
@@ -40,6 +46,7 @@ class Mac:
         self.lua.stdin.close()
         self.lua.stdout.close()
         self.lua.wait()
+        self.home.cleanup()
 
     def do(self, command, *args):
         self.lua.stdin.write(json.dumps({"do": command, "args": args, "n": len(args)}) + "\n")
@@ -151,7 +158,7 @@ request = json.loads(re.search(r"Machands\\.call\\(\\[(=*)\\[(.*)\\]\\1\\]\\)", 
 with open(%r, "a") as log:
     log.write(request["op"] + " " + request.get("text", "") + "\\n")
 replies = {
-    "hello": {"session": "s", "monitor": {}}, "type": {"pending": "j"}, "result": {"pending": "j"},
+    "hello": {"session": "s", "monitor": {}, "version": %r}, "type": {"pending": "j"}, "result": {"pending": "j"},
     "cancel": {"count": "typed 1 of 3 characters"},
 }
 print(json.dumps(dict({"ok": True}, **replies.get(request["op"], {}))))
@@ -440,16 +447,21 @@ class OrphanTypingTest(MacTest):
             self.assertEqual(self.mac.typed(), before)
 
 
-class ServeTest(MacTest):
+class ServeFrames(MacTest):
     def serve(self, *requests):
         out = self.piped(lambda: machands.serve(None), frames(*requests))
         replies = []
         while out:
             (n,) = struct.unpack(">I", out[:4])
-            replies.append(json.loads(out[4:4 + n]))
+            reply = json.loads(out[4:4 + n])
             out = out[4 + n:]
+            if "blob" in reply:
+                reply["image"], out = out[:reply["blob"]].decode(), out[reply["blob"]:]
+            replies.append(reply)
         return replies
 
+
+class ServeTest(ServeFrames):
     @mock.patch.object(machands, "JOB_TIMEOUT", 10)
     def test_a_timeout_ends_the_typing_and_the_retry_is_whole(self):
         self.mac.set("lag", 0.1)
@@ -1492,7 +1504,7 @@ class TargetTest(MacTest):
         with tempfile.TemporaryDirectory() as folder:
             log, stand_in = Path(folder, "log"), Path(folder, "hs")
             log.touch()
-            stand_in.write_text(STAND_IN_FOR_HS % (sys.executable, str(log)))
+            stand_in.write_text(STAND_IN_FOR_HS % (sys.executable, str(log), machands.VERSION))
             stand_in.chmod(0o755)
             env = dict(os.environ, MACHANDS_HS=str(stand_in), PYTHONDONTWRITEBYTECODE="1")
             loop = 'for text in one two three; do "%s" "%s" type $text; done' % (sys.executable, MACOS / "machands")
@@ -1656,6 +1668,660 @@ class ProcessTimeoutTest(MacTest):
                 self.assertKept()
 
 
+class ScrollTest(MacTest):
+    def scrolled(self, since=0):
+        return [(e["offsets"], e["unit"]) for e in self.mac.posted()[since:] if e["kind"] == "scrollWheel"]
+
+    def scroll(self, session, **args):
+        before = len(self.mac.posted())
+        self.assertTrue(self.finish(self.send(session, "scroll", **args))["ok"])
+        return self.scrolled(since=before)
+
+    def test_a_plain_scroll_stays_as_it_was(self):
+        session = self.hello()
+        for args, lines in (
+            ({"notches": 3}, -9), ({"notches": -3}, 9), ({"notches": 2000}, -6000), ({"notches": 2.5}, -6), ({"notches": "3"}, -9),
+            ({"notches": "many"}, 0), ({}, 0), ({"lines": 4}, 4), ({"lines": -4}, -4), ({"lines": 2.5}, 2),
+            ({"notches": 1, "axis": None, "pixels": None, "flick": None, "duration": None, "lines": None, "x": None, "y": None}, -3),
+        ):
+            with self.subTest(args):
+                self.assertEqual(self.scroll(session, **args), [([0, lines], "line")])
+        self.assertEqual({e["kind"] for e in self.mac.posted()}, {"scrollWheel"})
+
+    def test_every_amount_goes_along_its_axis_in_its_direction(self):
+        session = self.hello()
+        for amount, unit, size in (
+            ({"notches": 2}, "line", -6), ({"notches": -2}, "line", 6), ({"pixels": 40}, "pixel", -40), ({"pixels": -40.0}, "pixel", 40),
+            ({"lines": 2}, "line", 2), ({"lines": -2}, "line", -2), ({"notches": 1000}, "line", -3000), ({"notches": -1000}, "line", 3000),
+            ({"pixels": 100000}, "pixel", -100000), ({"pixels": -100000}, "pixel", 100000), ({"notches": 2, "flick": False}, "line", -6),
+        ):
+            with self.subTest(amount):
+                self.assertEqual(self.scroll(session, axis="vertical", **amount), [([0, size], unit)])
+                self.assertEqual(self.scroll(session, axis="horizontal", **amount), [([size, 0], unit)])
+        self.assertEqual(self.scroll(session, pixels=40), [([0, -40], "pixel")])
+
+    def test_a_scroll_over_a_point_moves_the_pointer_there_first(self):
+        self.assertTrue(self.send(self.hello(), "scroll", pixels=40, x=10, y=20.5)["ok"])
+        self.assertEqual([(e["kind"], e.get("point")) for e in self.mac.posted()], [("mouseMoved", [10, 20.5]), ("scrollWheel", None)])
+
+    def test_a_wrong_scroll_is_an_error_that_posts_nothing(self):
+        session = self.hello()
+        for wrong in (
+            {"axis": "sideways", "notches": 1}, {"axis": "Vertical", "notches": 1}, {"axis": 1, "notches": 1}, {"axis": "horizontal"},
+            {"axis": "horizontal", "notches": 1001}, {"axis": "horizontal", "notches": -1001}, {"axis": "horizontal", "notches": 2.5},
+            {"axis": "horizontal", "notches": "2"}, {"pixels": 100000.5}, {"pixels": -100001}, {"pixels": "40"}, {"pixels": [40]},
+            {"pixels": 40, "notches": 1}, {"pixels": 40, "notches": 0}, {"pixels": 40, "flick": 1}, {"pixels": 40, "flick": "true"},
+            {"flick": True}, {"flick": False}, {"flick": True, "notches": 3}, {"flick": True, "notches": 3, "pixels": 40},
+            {"duration": 100}, {"notches": 3, "duration": 100}, {"pixels": 40, "duration": 100},
+            {"pixels": 40, "duration": 100, "flick": False}, {"pixels": 40, "flick": True, "duration": 10001},
+            {"pixels": 40, "flick": True, "duration": -1}, {"pixels": 40, "flick": True, "duration": 0.5},
+            {"pixels": 40, "flick": True, "duration": "100"},
+            {"pixels": 0.5}, {"pixels": -7.25, "axis": "horizontal"}, {"pixels": 40.5, "flick": True},
+            {"notches": 1, "lines": 1}, {"pixels": 40, "lines": 1}, {"lines": 1, "flick": True}, {"lines": 1, "duration": 100},
+            {"axis": "horizontal", "lines": 2.5}, {"axis": "horizontal", "lines": "2"}, {"axis": "horizontal", "lines": 3001}, {"lines": "many"},
+        ):
+            with self.subTest(wrong):
+                reply = self.finish(self.send(session, "scroll", x=5, y=6, **wrong))
+                self.assertFalse(reply["ok"], reply)
+                self.assertEqual(self.mac.posted(), [])
+
+    def test_one_coordinate_alone_is_an_error_that_posts_nothing(self):
+        session = self.hello()
+        for amount in ({"notches": 1}, {"pixels": 40}, {"pixels": 40, "flick": True}):
+            for alone, missing in (({"x": 5}, "y"), ({"y": 5}, "x")):
+                with self.subTest(amount=amount, alone=alone):
+                    self.assertIn(missing + " must be a number", self.finish(self.send(session, "scroll", **amount, **alone))["error"])
+                    self.assertEqual(self.mac.posted(), [])
+
+    def test_a_wrong_value_is_named_with_what_it_should_be(self):
+        session = self.hello()
+        for args, text in (
+            ({"axis": "sideways", "notches": 1}, '"axis" is "sideways", not "vertical" or "horizontal"'),
+            ({"axis": "vertical", "notches": 2.5}, '"notches" is 2.5, not a whole number from -1000 to 1000'),
+            ({"pixels": 100001}, '"pixels" is 100001, not a number from -100000 to 100000'),
+            ({"pixels": 0.5}, '"pixels" is 0.5, and the Mac scrolls whole px only'),
+            ({"pixels": 1, "flick": 1}, '"flick" is 1, not true or false'),
+            ({"pixels": 1, "flick": True, "duration": 10001}, '"duration" is 10001, not a whole number from 0 to 10000'),
+            ({"pixels": 1, "duration": 5}, '"duration" needs "flick": true'),
+            ({"flick": True, "notches": 3}, '"flick" needs "pixels", not "notches"'),
+            ({"flick": True}, 'a scroll needs "notches" or "pixels"'),
+            ({"notches": 1, "pixels": 1}, 'a scroll takes "notches" or "pixels", not both'),
+            ({"notches": 1, "lines": 1}, 'a scroll takes "notches" or "lines", not both'),
+        ):
+            with self.subTest(args):
+                self.assertEqual(self.send(session, "scroll", **args)["error"], text)
+
+    def test_the_owner_reads_the_direction_and_the_amount(self):
+        session = self.hello()
+        for args, caption in (
+            ({"notches": 3}, "scroll down 3"), ({"notches": -3}, "scroll up 3"), ({}, "scroll down 0"),
+            ({"axis": "horizontal", "notches": 2}, "scroll right 2"), ({"axis": "horizontal", "notches": -2}, "scroll left 2"),
+            ({"pixels": 40}, "scroll down 40 px"), ({"lines": 2}, "scroll up 2 lines"),
+            ({"axis": "horizontal", "pixels": -1200, "flick": True, "duration": 0}, "flick left 1200 px"),
+            ({"pixels": 40, "notches": 1}, "scroll"), ({"axis": ["x"], "pixels": {"a": 1}}, "scroll"),
+        ):
+            with self.subTest(args):
+                self.finish(self.send(session, "scroll", **args))
+                self.assertEqual(self.mac.do("look")["captions"], ["machands: " + caption])
+
+
+class FlickTest(MacTest):
+    def flick(self, session, **args):
+        self.began, self.before = self.mac.clock(), len(self.mac.posted())
+        return self.send(session, "scroll", **dict({"pixels": 6000, "flick": True}, **args))
+
+    def events(self):
+        return [e for e in self.mac.posted()[self.before:] if e["kind"] == "scrollWheel"]
+
+    def scrolled(self, slot=1):
+        return -sum(e["offsets"][slot] for e in self.events())
+
+    def test_a_flick_adds_up_and_follows_the_decay(self):
+        session = self.hello()
+        for pixels, axis, slot, milliseconds in ((6000, "vertical", 1, 500), (-6000, "horizontal", 0, 500), (100000, "horizontal", 0, 10000), (3, "vertical", 1, 300)):
+            with self.subTest(pixels=pixels, axis=axis):
+                self.assertTrue(self.finish(self.flick(session, pixels=pixels, axis=axis, duration=milliseconds))["ok"])
+                done, seconds = 0, milliseconds / 1000
+                for event in self.events():
+                    self.assertEqual((event["unit"], event["offsets"][1 - slot]), ("pixel", 0))
+                    self.assertLess(event["offsets"][slot] * pixels, 0)
+                    done -= event["offsets"][slot]
+                    passed = (event["at"] - self.began) / seconds
+                    share = (1 - math.exp(-5 * min(1, passed))) / (1 - math.exp(-5))
+                    self.assertAlmostEqual(done, pixels * share, delta=0.51)
+                self.assertEqual(done, pixels)
+
+    def test_a_short_flick_is_the_known_series(self):
+        self.assertTrue(self.finish(self.flick(self.hello(), pixels=1000, duration=50))["ok"])
+        self.assertEqual([e["offsets"] for e in self.events()], [[0, -636], [0, -235], [0, -86], [0, -31], [0, -12]])
+
+    def test_a_flick_takes_its_duration_and_a_second_by_default(self):
+        session = self.hello()
+        for lag in (0, 0.007):
+            self.mac.set("lag", lag)
+            for args, seconds in (({}, 1), ({"duration": None}, 1), ({"duration": 200}, 0.2), ({"duration": 10000}, 10)):
+                with self.subTest(args=args, lag=lag):
+                    reply = self.flick(session, pixels=100000, **args)
+                    self.assertIn("pending", reply)
+                    self.assertTrue(self.finish(reply)["ok"])
+                    self.assertAlmostEqual(self.events()[-1]["at"] - self.began, seconds, delta=0.02)
+                    self.assertEqual(self.scrolled(), 100000)
+
+    def test_a_flick_without_a_duration_to_fill_is_one_event(self):
+        for pixels in (300, -300):
+            with self.subTest(pixels):
+                self.assertTrue(self.finish(self.flick(self.hello(), pixels=pixels, duration=0))["ok"])
+                self.assertEqual([e["offsets"] for e in self.events()], [[0, -pixels]])
+
+    def test_a_clock_that_is_set_back_does_not_turn_a_flick_around(self):
+        self.mac.advance(10)
+        job = self.flick(self.hello())
+        self.mac.advance(0.3)
+        self.mac.do("set_clock_back", 2)
+        self.assertTrue(self.finish(job)["ok"])
+        self.assertTrue(all(e["offsets"][1] < 0 for e in self.events()))
+        self.assertEqual(self.scrolled(), 6000)
+
+    def assertStopped(self, error, reason):
+        self.assertIn(reason, error)
+        done = self.scrolled()
+        self.assertTrue(0 < done < 6000, done)
+        self.assertTrue(error.endswith("; scrolled %d of 6000 px" % done), (done, error))
+
+    def test_every_guard_stops_a_flick_at_once_and_says_how_far_it_came(self):
+        for name, trip, reason in (
+            ("owner mouse", lambda: self.mac.do("owner", "mouseMoved", 300, 300), "refused: the owner"),
+            ("owner scroll", lambda: self.mac.do("owner", "scrollWheel"), "refused: the owner"),
+            ("owner key", lambda: self.mac.do("owner", "keyDown"), "refused: the owner"),
+            ("stop file", lambda: self.mac.set("stopFile", True), "refused: the stop file"),
+            ("locked screen", lambda: self.mac.set("locked", True), "refused: the screen is locked"),
+            ("secure input", lambda: self.mac.set("secure", True), "refused: secure input"),
+            ("watch off", lambda: self.mac.do("tap_off"), "refused: the takeover watch"),
+        ):
+            with self.subTest(name):
+                for flag in ("secure", "stopFile", "locked"):
+                    self.mac.set(flag, False)
+                self.mac.advance(6)
+                job = self.flick(self.hello())
+                self.mac.advance(0.101)
+                trip()
+                before = self.scrolled()
+                self.assertStopped(self.finish(job)["error"], reason)
+                self.mac.advance(5)
+                self.assertEqual(self.scrolled(), before)
+
+    def test_a_flick_ends_with_its_session(self):
+        session = self.hello()
+        job = self.flick(session)
+        self.mac.advance(0.1)
+        self.send(session, "bye")
+        before = self.scrolled()
+        self.assertStopped(self.finish(job)["error"], "the flick stopped: its session ended")
+        self.mac.advance(5)
+        self.assertEqual(self.scrolled(), before)
+
+    def test_a_flick_ends_when_its_client_gives_up(self):
+        job = self.flick(self.hello())
+        self.mac.advance(0.1)
+        self.assertEqual(self.mac.raw({"op": "cancel", "job": job["pending"]})["count"], "scrolled %d of 6000 px" % self.scrolled())
+        before = self.scrolled()
+        self.mac.advance(5)
+        self.assertEqual(self.scrolled(), before)
+
+    def test_a_flick_ends_when_its_client_vanishes(self):
+        job = self.flick(self.hello(), duration=10000)
+        self.mac.advance(3.1)
+        before = self.scrolled()
+        self.mac.advance(20)
+        self.assertEqual(self.scrolled(), before)
+        self.assertStopped(self.finish(job)["error"], "the flick stopped: its client went away")
+
+    def test_the_count_of_a_flick_up_or_left_has_no_sign(self):
+        job = self.flick(self.hello(), pixels=-6000)
+        self.mac.advance(0.1)
+        self.assertEqual(self.mac.raw({"op": "cancel", "job": job["pending"]})["count"], "scrolled %d of 6000 px" % -self.scrolled())
+
+    def test_no_other_input_starts_while_a_flick_runs(self):
+        first, second = self.hello(), self.hello()
+        job = self.flick(first)
+        self.mac.advance(0.1)
+        for session in (first, second):
+            for op, args in INPUTS + [("scroll", {"pixels": 9, "flick": True}), ("launch", {"app": "App"}), ("bring", {"address": 77})]:
+                with self.subTest(op=op, same=session == first):
+                    self.assertRefused(self.finish(self.send(session, op, **args)))
+        self.assertTrue(self.send(second, "state")["ok"])
+        self.assertTrue(self.finish(job)["ok"])
+        self.assertEqual(self.scrolled(), 6000)
+        self.assertEqual({e["kind"] for e in self.mac.posted()}, {"scrollWheel"})
+        self.assertTrue(self.send(second, "click", x=10, y=10)["ok"])
+
+    def test_input_is_free_again_once_the_client_of_a_flick_is_gone(self):
+        session = self.hello()
+        self.flick(session)
+        self.send(session, "bye")
+        self.assertTrue(self.send(self.hello(), "click", x=10, y=10)["ok"])
+        self.flick(self.hello(), duration=10000)
+        self.mac.advance(3.1)
+        self.assertTrue(self.send(self.hello(), "click", x=10, y=10)["ok"])
+
+    def test_no_flick_starts_while_a_text_is_typed(self):
+        session = self.hello()
+        job = self.send(session, "type", text="x" * 100)
+        self.mac.advance(0.1)
+        self.assertRefused(self.finish(self.flick(session)))
+        self.assertTrue(self.finish(job)["ok"])
+        self.assertEqual(self.events(), [])
+
+
+class OriginTest(MacTest):
+    POINTERS = [("click", {}), ("move", {}), ("scroll", {"notches": 1}), ("scroll", {"pixels": 9, "flick": True, "duration": 20})]
+
+    def on(self, screen=None):
+        return self.mac.raw({"op": "hello", "monitor": screen})["session"]
+
+    def landed(self, session, op, **args):
+        before = len(self.mac.posted())
+        reply = self.finish(self.send(session, op, **args))
+        self.assertTrue(reply["ok"], reply)
+        points = [e["point"] for e in self.mac.posted()[before:] if "point" in e]
+        self.assertTrue(all(point == points[0] for point in points), points)
+        return points[0]
+
+    def refusal(self, session, op, **args):
+        before = self.mac.posted()
+        reply = self.finish(self.send(session, op, **args))
+        self.assertFalse(reply["ok"], reply)
+        self.assertEqual(self.mac.posted(), before)
+        return reply["error"]
+
+    def test_a_point_counts_from_the_window_with_the_address(self):
+        first, second = self.on(), self.on("Second")
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                for session, address, x, y, point in (
+                    (first, "501", 10, 20.5, [110, 220.5]), (first, 501, 0, 0, [100, 200]), (first, "501", 799.5, 599.5, [899.5, 799.5]),
+                    (first, "502", 100.5, 0.5, [0, 650]), (first, "502", 500, 250, [399.5, 899.5]), (second, "503", 10, 20, [1550, 20]),
+                ):
+                    self.assertEqual(self.landed(session, op, origin="window", address=address, x=x, y=y, **args), point)
+
+    def test_a_point_counts_from_the_front_window_without_an_address(self):
+        session = self.on()
+        self.mac.set("focused", 501)
+        address = self.send(session, "state")["window"]["address"]
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                self.assertEqual(self.landed(session, op, origin="window", x=10, y=20, **args), [110, 220])
+                self.assertEqual(self.landed(session, op, origin="window", address=address, x=10, y=20, **args), [110, 220])
+
+    def test_a_point_counts_from_the_screen_unless_the_request_says_window(self):
+        first, second = self.on(), self.on("Second")
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                for origin in ({}, {"origin": None, "address": None}, {"origin": "monitor"}):
+                    self.assertEqual(self.landed(first, op, x=10, y=20, **origin, **args), [10, 20])
+                    self.assertEqual(self.landed(second, op, x=10, y=20, **origin, **args), [1450, -80])
+
+    def test_a_point_outside_the_visible_part_is_refused_with_the_window_size(self):
+        session = self.on()
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                for address, x, y, text in (
+                    ("501", -1, 20, "-1, 20 is outside the visible part of the 800x600 window"),
+                    ("501", 800, 20, "800, 20 is outside the visible part of the 800x600 window"),
+                    ("501", 10, -0.5, "10, -0.5 is outside the visible part of the 800x600 window"),
+                    ("501", 10, 600, "10, 600 is outside the visible part of the 800x600 window"),
+                    ("502", 99, 20, "99, 20 is outside the visible part of the 501x400 window"),
+                    ("502", 200, 251, "200, 251 is outside the visible part of the 501x400 window"),
+                ):
+                    self.assertEqual(self.refusal(session, op, origin="window", address=address, x=x, y=y, **args), text)
+
+    def test_a_window_that_cannot_be_pointed_into_is_refused_with_the_reason(self):
+        first, second = self.on(), self.on("Second")
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                for session, address, text in (
+                    (first, "999", "no window 999"), (first, "Whole", "no window Whole"), (first, "", "no window "),
+                    (first, "504", "window 504 is minimized, hidden or on another Space"),
+                    (first, "503", "no part of window 503 is on Screen"), (second, "501", "no part of window 501 is on Second"),
+                ):
+                    self.assertEqual(self.refusal(session, op, origin="window", address=address, x=10, y=20, **args), text)
+                self.assertIn("no front window", self.refusal(first, op, origin="window", x=10, y=20, **args))
+
+    def test_an_origin_or_an_address_that_would_be_ignored_is_an_error(self):
+        session = self.on()
+        for op, args in self.POINTERS:
+            with self.subTest(op=op, **args):
+                for wrong, text in (
+                    ({"origin": "screen"}, '"origin" is "screen", not "monitor" or "window"'), ({"origin": 1}, '"origin" is 1, not "monitor" or "window"'),
+                    ({"address": "501"}, 'needs "origin": "window"'), ({"origin": "monitor", "address": "501"}, 'needs "origin": "window"'),
+                ):
+                    self.assertIn(text, self.refusal(session, op, x=10, y=20, **wrong, **args))
+                    if op == "scroll":
+                        self.assertIn(text, self.refusal(session, op, **wrong, **args))
+
+    def test_a_scroll_without_a_point_leaves_the_pointer_where_it_is(self):
+        self.assertTrue(self.send(self.on(), "scroll", notches=1, origin="window", address="501")["ok"])
+        self.assertEqual([(e["kind"], e["offsets"]) for e in self.mac.posted()], [("scrollWheel", [0, -3])])
+
+    def test_a_scroll_without_a_point_is_refused_too_when_its_window_cannot_be_used(self):
+        for address, text in (("999", "no window 999"), ("504", "minimized"), ("503", "no part of window 503"), (None, "no front window")):
+            with self.subTest(address):
+                self.assertIn(text, self.refusal(self.on(), "scroll", notches=1, origin="window", address=address))
+
+    def test_the_owner_reads_that_a_point_is_in_the_window(self):
+        session = self.on()
+        for op, args, caption in (
+            ("click", {"origin": "window", "address": "501"}, "click 10, 20 in the window"), ("click", {}, "click 10, 20"),
+            ("move", {"origin": "window", "address": "501"}, "move to 10, 20 in the window"), ("move", {"origin": "monitor"}, "move to 10, 20"),
+        ):
+            with self.subTest(op=op, **args):
+                self.assertTrue(self.send(session, op, x=10, y=20, **args)["ok"])
+                self.assertEqual(self.mac.do("look")["captions"], ["machands: " + caption])
+
+    def test_a_button_the_mac_does_not_have_is_not_a_left_click(self):
+        session = self.on()
+        for button, text in (("middle", '"middle"'), ("Right", '"Right"'), (2, "2"), (False, "false")):
+            with self.subTest(button):
+                self.assertEqual(self.refusal(session, "click", x=10, y=20, button=button), '"button" is %s, not "left" or "right"' % text)
+        for button, kind in ((None, "leftMouseDown"), ("left", "leftMouseDown"), ("right", "rightMouseDown")):
+            with self.subTest(button):
+                before = len(self.mac.posted())
+                self.assertTrue(self.send(session, "click", x=10, y=20, button=button)["ok"])
+                self.assertEqual([e["kind"] for e in self.mac.posted()[before:] if e["kind"].endswith("Down")], [kind])
+
+    def test_a_move_that_should_travel_is_refused(self):
+        session = self.on()
+        for travel in ({"steps": 5}, {"duration": 100}, {"steps": 5, "duration": 100}):
+            with self.subTest(travel):
+                self.assertIn("jumps", self.refusal(session, "move", x=10, y=20, **travel))
+        self.assertEqual(self.landed(session, "move", x=10, y=20, steps=None, duration=None), [10, 20])
+
+
+class ScreenshotTest(MacTest):
+    def hides(self):
+        return self.mac.do("look")["hides"]
+
+    def capture(self, screen=None, **args):
+        session = self.mac.raw({"op": "hello", "monitor": screen})["session"]
+        reply = self.finish(self.send(session, "screenshot", **args))
+        self.assertTrue(reply["ok"], reply)
+        image = Path(reply["path"]).read_text()
+        self.assertTrue(image.startswith("%s %dx%d of " % (reply["format"], reply["width"], reply["height"])), (reply, image))
+        return reply, image.split(" of ")[1]
+
+    def test_a_plain_capture_is_the_whole_screen(self):
+        for args, size, scale in (({"logical": True}, (1440, 900), 1), ({}, (2880, 1800), 2), ({"region": None, "address": None, "format": None}, (2880, 1800), 2)):
+            with self.subTest(args):
+                reply, shows = self.capture(**args)
+                self.assertEqual(((reply["width"], reply["height"]), reply["scale"], reply["format"]), (size, scale, "png"))
+                self.assertEqual(shows, "Screen 0,0 1440x900")
+                self.assertFalse({"address", "frame", "region"} & set(reply), reply)
+
+    def test_a_region_is_captured_in_points_of_the_driven_screen(self):
+        for screen, native in (("Screen", 2), ("Second", 1)):
+            for region, whole in (
+                ([10, 20, 300, 200], [10, 20, 300, 200]), ([10.4, 19.5, 299.6, 200.2], [10, 20, 300, 200]), ([0, 0, 1, 1], [0, 0, 1, 1]),
+                ([1180, 420, 100, 200], [1180, 420, 100, 200]),
+            ):
+                for logical, scale in ((True, 1), (False, native)):
+                    with self.subTest(screen=screen, region=region, logical=logical):
+                        reply, shows = self.capture(screen, region=region, logical=logical, format="jpeg")
+                        self.assertEqual(shows, "%s %d,%d %dx%d" % (screen, *whole))
+                        self.assertEqual((reply["width"], reply["height"], reply["scale"]), (whole[2] * scale, whole[3] * scale, scale))
+                        self.assertEqual((reply["region"], reply["format"]), (whole, "jpeg"))
+                        self.assertNotIn("address", reply)
+
+    def test_the_whole_screen_can_be_a_region(self):
+        self.assertEqual(self.capture(region=[0, 0, 1440, 900])[1], "Screen 0,0 1440x900")
+
+    def test_a_window_is_captured_where_it_is_visible(self):
+        for screen, address, frame, visible, native in (
+            ("Screen", "501", [100, 200, 800, 600], [100, 200, 800, 600], 2), ("Screen", 502, [-100.5, 649.5, 501, 400], [0, 650, 400, 250], 2),
+            ("Second", "503", [100, 100, 600, 400], [100, 100, 600, 400], 1),
+        ):
+            for logical, scale in ((True, 1), (False, native)):
+                with self.subTest(address=address, logical=logical):
+                    reply, shows = self.capture(screen, address=address, logical=logical)
+                    self.assertEqual(shows, "%s %d,%d %dx%d" % (screen, *visible))
+                    self.assertEqual((reply["width"], reply["height"], reply["scale"]), (visible[2] * scale, visible[3] * scale, scale))
+                    self.assertEqual((reply["address"], reply["frame"], reply["region"]), (str(address), frame, visible))
+
+    def test_a_pixel_of_a_window_capture_is_the_same_point_in_the_window(self):
+        session = self.hello()
+        reply, _ = self.capture(address="502")
+        px, py = 300, 120
+        x, y = (at / reply["scale"] + reply["region"][i] for i, at in enumerate((px, py)))
+        self.assertTrue(self.send(session, "move", x=x, y=y)["ok"])
+        self.assertTrue(self.send(session, "move", x=x - reply["frame"][0], y=y - reply["frame"][1], origin="window", address="502")["ok"])
+        self.assertEqual([e["point"] for e in self.mac.posted()], [[150, 710]] * 2)
+
+    def test_a_wrong_capture_is_an_error_before_the_overlay_is_hidden(self):
+        session = self.hello()
+        for args, text in (
+            ({"format": "qoi"}, '"format" is "qoi", not "jpeg" or "png"'), ({"format": "PNG"}, '"format" is "PNG", not "jpeg" or "png"'),
+            ({"format": "jpg"}, "not"), ({"format": ""}, "not"), ({"format": 1}, "not"), ({"format": ["png"]}, "not"), ({"format": False}, "not"),
+            ({"region": [0, 0, 10, 10], "address": "501"}, 'an "address" or a "region", not both'),
+            ({"region": [1400, 0, 100, 100]}, '"region" is [1400,0,100,100], not the [x, y, width, height] of a part of the 1440x900 screen'),
+            *(({"region": region}, '"region" is ') for region in (
+                [], [1, 2, 3], [1, 2, 3, 4, 5], [0, 0, 0, 10], [0, 0, 10, 0.4], [0, 0, -10, 10], [-1, 0, 10, 10], [0, -5, 10, 10], [0, 801, 10, 100],
+                [0, 0, 1441, 900], [0, 0, "10", 10], [0, 0, None, 10], [0, 0, 1e300, 10], "0,0,10,10", "1234", 7, {"x": 0, "y": 0, "w": 10, "h": 10}, False,
+            )),
+            ({"address": "999"}, "no window 999"), ({"address": "504"}, "window 504 is minimized, hidden or on another Space"),
+            ({"address": "503"}, "no part of window 503 is on Screen"),
+        ):
+            with self.subTest(args):
+                reply = self.send(session, "screenshot", **args)
+                self.assertFalse(reply["ok"], reply)
+                self.assertIn(text, reply["error"])
+                self.mac.advance(1)
+                self.assertEqual((self.hides(), list(self.mac.state_dir.iterdir())), (0, []))
+
+    def test_the_overlay_is_hidden_for_a_part_too_and_comes_back(self):
+        for args in ({}, {"region": [0, 0, 10, 10]}, {"address": "501"}):
+            with self.subTest(args):
+                before = self.hides()
+                self.assertNotIn("overlay", self.capture(**args)[1])
+                self.assertEqual(self.hides(), before + 1)
+
+    def test_a_screen_that_cannot_be_captured_is_an_error(self):
+        self.mac.set("asleep", True)
+        for args in ({}, {"region": [0, 0, 10, 10]}, {"address": "501"}):
+            with self.subTest(args):
+                self.assertIn("could not be captured", self.finish(self.send(self.hello(), "screenshot", **args))["error"])
+
+
+def wheel(events):
+    return [(e["offsets"], e["unit"]) for e in events if e["kind"] == "scrollWheel"]
+
+
+class ServeOptionsTest(ServeFrames):
+    def test_a_capture_arrives_with_what_turns_a_pixel_into_a_point(self):
+        _, whole, null, region, window = self.serve(
+            {"op": "hello"}, {"op": "screenshot", "logical": True}, {"op": "screenshot", "format": None, "region": None},
+            {"op": "screenshot", "format": "png", "region": [10, 20, 30, 40]}, {"op": "screenshot", "address": "502", "logical": True},
+        )
+        self.assertEqual(whole["image"], "jpeg 1440x900 of Screen 0,0 1440x900")
+        self.assertEqual(null["image"], "jpeg 2880x1800 of Screen 0,0 1440x900")
+        self.assertEqual(region["image"], "png 60x80 of Screen 10,20 30x40")
+        self.assertEqual((region["width"], region["height"], region["scale"], region["region"]), (60, 80, 2, [10, 20, 30, 40]))
+        self.assertEqual(window["image"], "jpeg 400x250 of Screen 0,650 400x250")
+        self.assertEqual((window["address"], window["frame"], window["region"]), ("502", [-100.5, 649.5, 501, 400], [0, 650, 400, 250]))
+        self.assertEqual(list(self.mac.state_dir.iterdir()), [])
+
+    def test_what_the_mac_cannot_do_is_an_error_and_the_next_request_is_served(self):
+        wrong = [
+            {"op": "screenshot", "format": "qoi"}, {"op": "screenshot", "region": [0, 0, 0, 0]}, {"op": "screenshot", "address": "504"},
+            {"op": "click", "x": 1, "y": 2, "button": "middle"}, {"op": "move", "x": 1, "y": 2, "steps": 5},
+            {"op": "scroll", "pixels": 0.5}, {"op": "click", "x": 900, "y": 2, "origin": "window", "address": "501"},
+        ]
+        replies = self.serve({"op": "hello"}, *wrong, {"op": "click", "x": 1, "y": 2, "origin": "window", "address": "501"})
+        self.assertEqual([r["ok"] for r in replies], [True] + [False] * len(wrong) + [True])
+        self.assertEqual({tuple(e["point"]) for e in self.mac.posted()}, {(101, 202)})
+
+    def test_a_flick_is_answered_when_it_is_over(self):
+        began = self.mac.clock()
+        _, flick = self.serve({"op": "hello"}, {"op": "scroll", "pixels": -900, "axis": "horizontal", "flick": True, "duration": 400})
+        self.assertEqual(flick, {"ok": True})
+        self.assertEqual(sum(offsets[0] for offsets, _ in wheel(self.mac.posted())), 900)
+        self.assertGreater(self.mac.clock() - began, 0.4)
+
+    def test_a_flick_stops_when_nobody_reads_the_replies(self):
+        self.when("scroll", lambda: self.mac.at_time.append((self.mac.clock() + 1, self.reader_goes)))
+        with self.assertRaises((BrokenPipeError, ValueError)):
+            self.serve({"op": "hello"}, {"op": "scroll", "pixels": 100000, "flick": True, "duration": 10000})
+        before = wheel(self.mac.posted())
+        self.assertLess(0, -sum(offsets[1] for offsets, _ in before))
+        self.assertLess(-sum(offsets[1] for offsets, _ in before), 60000)
+        self.mac.advance(10)
+        self.assertEqual(wheel(self.mac.posted()), before)
+
+    def reader_goes(self):
+        self.reader.close()
+
+
+class CommandTest(MacTest):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        self.out = str(self.mac.state_dir / "out.png")
+
+    def run_command(self, *argv):
+        before = len(self.mac.posted())
+        with tempfile.TemporaryFile("w+") as stdout, mock.patch.object(sys, "stdout", stdout):
+            machands.main([str(arg) for arg in argv])
+            stdout.seek(0)
+            return stdout.read(), self.mac.posted()[before:]
+
+    def refusal(self, *argv):
+        before = self.mac.posted()
+        with self.assertRaises(SystemExit) as stopped:
+            self.run_command(*argv)
+        self.assertEqual(self.mac.posted(), before)
+        return str(stopped.exception)
+
+    def test_scroll_says_every_option(self):
+        for argv, offsets, unit, point in (
+            (["3"], [0, -9], "line", None), (["-3"], [0, 9], "line", None), (["2000"], [0, -6000], "line", None),
+            (["--at", 10, 20, "3"], [0, -9], "line", [10, 20]), (["3", "--at", 10, 20], [0, -9], "line", [10, 20]),
+            (["--horizontal", "-3"], [9, 0], "line", None), (["3", "--horizontal"], [-9, 0], "line", None),
+            (["--pixels", "40"], [0, -40], "pixel", None), (["--pixels", "-40", "--horizontal"], [40, 0], "pixel", None),
+            (["--pixels", "40", "--flick", "--duration", "0"], [0, -40], "pixel", None),
+            (["3", "--at", 10, 20, "--window", "501"], [0, -9], "line", [110, 220]), (["--window", "501", "3", "--at", 10, 20], [0, -9], "line", [110, 220]),
+        ):
+            with self.subTest(argv):
+                _, events = self.run_command("scroll", *argv)
+                self.assertEqual(wheel(events), [(offsets, unit)])
+                self.assertEqual([e["point"] for e in events if "point" in e], [point] if point else [])
+
+    def test_a_flick_command_ends_with_the_flick(self):
+        began = self.mac.clock()
+        _, events = self.run_command("scroll", "--pixels", 6000, "--flick", "--duration", 300)
+        self.assertEqual(sum(offsets[1] for offsets, _ in wheel(events)), -6000)
+        self.assertGreater(self.mac.clock() - began, 0.3)
+
+    def test_a_flick_command_that_is_stopped_says_how_far_it_came(self):
+        self.mac.at_time.append((self.mac.clock() + 0.3, lambda: self.mac.do("owner", "keyDown")))
+        with self.assertRaises(SystemExit) as stopped:
+            self.run_command("scroll", "--pixels", 6000, "--flick")
+        done = -sum(offsets[1] for offsets, _ in wheel(self.mac.posted()))
+        self.assertTrue(0 < done < 6000, done)
+        self.assertRegex(str(stopped.exception), "^machands: refused: the owner .*; scrolled %d of 6000 px$" % done)
+
+    def test_click_and_move_point_into_a_window(self):
+        self.mac.set("focused", 502)
+        for command in ("click", "move"):
+            for argv, point in (([10, 20], [10, 20]), ([10, 20, "--window", "501"], [110, 220]), (["--window", "501", 10, 20], [110, 220]), ([200, 20, "--window"], [99.5, 669.5])):
+                with self.subTest(command=command, argv=argv):
+                    self.assertEqual({tuple(e["point"]) for e in self.run_command(command, *argv)[1]}, {tuple(point)})
+
+    def test_shot_says_where_a_part_of_the_screen_is(self):
+        for argv, image, where in (
+            ([], "jpeg 1440x900 of Screen 0,0 1440x900", ""), (["--native", "--png"], "png 2880x1800 of Screen 0,0 1440x900", ""),
+            (["--region", 10, 20, 30, 40], "jpeg 30x40 of Screen 10,20 30x40", " at 10,20"),
+            (["--window", 502, "--native"], "jpeg 800x500 of Screen 0,650 400x250", " at 0,650"),
+        ):
+            with self.subTest(argv):
+                printed, _ = self.run_command("shot", "--out", self.out, *argv)
+                self.assertEqual(Path(self.out).read_text(), image)
+                self.assertEqual(printed, "%s %s%s\n" % (self.out, image.split()[1], where))
+
+    def test_a_wrong_command_is_an_error(self):
+        for argv, text in (
+            (["scroll"], "needs notches or pixels"), (["scroll", "--window", "3"], "needs notches or pixels"), (["scroll", "--horizontal"], "needs"),
+            (["scroll", "3", "--pixels", "40"], "not both"), (["scroll", "3", "--flick"], 'needs "pixels"'), (["scroll", "3", "--duration", "5"], 'needs "flick"'),
+            (["scroll", "--pixels", "0.5"], "whole px"), (["click", 900, 20, "--window", "501"], "outside"), (["move", 10, 20, "--window", "999"], "no window 999"),
+            (["click", 10, 20, "--window"], "no front window"), (["shot", "--out", self.out, "--region", 0, 0, 10, 10, "--window", "501"], "not both"),
+            (["shot", "--out", self.out, "--window", "504"], "minimized"),
+        ):
+            with self.subTest(argv):
+                self.assertIn(text, self.refusal(*argv))
+
+    def test_windows_lists_what_can_be_pointed_into(self):
+        self.assertEqual(self.run_command("windows")[0].splitlines(), [
+            '501 Notes "Whole" [100, 200, 800, 600]', '502 Maps "Cut" [-100.5, 649.5, 501, 400]', '503 Mail "Elsewhere" [1540, 0, 600, 400]',
+        ])
+
+
+class VersionTest(ServeFrames):
+    CLICK = {"op": "click", "x": 10, "y": 20, "origin": "window", "address": "501"}
+
+    def load(self, version):
+        lua = (MACOS / "machands.lua").read_text()
+        stated = 'M.VERSION = "%s"' % machands.VERSION
+        self.assertIn(stated, lua)
+        other = self.mac.state_dir / "other.lua"
+        other.write_text(lua.replace(stated, 'M.VERSION = "%s"' % version if version else "M.VERSION = nil"))
+        self.mac.do("load", str(other))
+        self.mac.advance(6)
+
+    def assertOldLuaNamed(self, error, version):
+        self.assertIn("version " + version, error)
+        self.assertIn("reload the Hammerspoon config", error)
+
+    def assertNothingHappened(self):
+        look = self.mac.do("look")
+        self.assertEqual((look["posted"], look["hides"]), ([], 0))
+        self.mac.advance(3)
+        self.assertEqual(self.mac.do("look")["frames"], 0)
+
+    def test_serve_does_nothing_with_another_lua_version(self):
+        for version in ("0.2.0", None):
+            with self.subTest(version):
+                self.load(version)
+                for reply in self.serve({"op": "hello"}, self.CLICK, {"op": "screenshot"}, {"op": "scroll", "pixels": 40, "axis": "horizontal"}):
+                    self.assertFalse(reply["ok"])
+                    self.assertOldLuaNamed(reply["error"], version or "unknown")
+                self.assertNothingHappened()
+
+    def test_the_command_and_the_tools_do_nothing_with_another_lua_version(self):
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        self.load("0.2.0")
+        with self.assertRaises(SystemExit) as stopped:
+            machands.main(["click", "10", "20", "--window", "501"])
+        self.assertOldLuaNamed(str(stopped.exception), "0.2.0")
+        for tool, args in (("click", {"x": 10, "y": 20, "window": "501"}), ("scroll", {"pixels": 40}), ("screenshot", {})):
+            with self.subTest(tool):
+                with self.assertRaises(machands.HandsError) as refused:
+                    machands.run_tool(tool, args)
+                self.assertOldLuaNamed(str(refused.exception), "0.2.0")
+        self.assertNothingHappened()
+
+    def test_a_running_client_stops_when_another_version_is_loaded_and_goes_on_latched_when_its_own_is_back(self):
+        session = machands.Session("test")
+        self.load("0.2.0")
+        for _ in range(2):
+            with self.assertRaises(machands.HandsError) as refused:
+                session("click", x=10, y=20)
+            self.assertOldLuaNamed(str(refused.exception), "0.2.0")
+        self.mac.reload()
+        self.mac.advance(6)
+        with self.assertRaises(machands.HandsError) as latched:
+            session("click", x=10, y=20)
+        self.assertIn("lost this session", str(latched.exception))
+        self.assertTrue(session("state")["takeover"])
+        self.assertEqual(self.mac.posted(), [])
+
+
 class PasswordFieldTest(MacTest):
     PASSWORD = "AXSecureTextField"
 
@@ -1707,6 +2373,72 @@ class McpTest(MacTest):
     def test_both_halves_state_one_version(self):
         reply = self.talk(b'{"id":1,"method":"initialize"}')[0]
         self.assertEqual(reply["result"]["serverInfo"]["version"], self.mac.raw({"op": "doctor"})["version"])
+
+    def use(self, name, **arguments):
+        line = json.dumps({"id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}).encode()
+        before = len(self.mac.posted())
+        result = self.talk(line)[0]["result"]
+        return result["content"], result.get("isError", False), self.mac.posted()[before:]
+
+    def test_every_capture_names_the_point_of_its_first_pixel(self):
+        for arguments, image, note in (
+            ({}, "jpeg 1440x900 of Screen 0,0 1440x900", "image 1440x900, 1 px per point, the top left pixel is the screen point 0,0"),
+            ({"native": True}, "jpeg 2880x1800 of Screen 0,0 1440x900", "image 2880x1800, 2 px per point, the top left pixel is the screen point 0,0"),
+            ({"region": [10, 20, 30, 40]}, "jpeg 30x40 of Screen 10,20 30x40", "image 30x40, 1 px per point, the top left pixel is the screen point 10,20"),
+            ({"window": "502", "native": True}, "jpeg 800x500 of Screen 0,650 400x250", "image 800x500, 2 px per point, the top left pixel is the screen point 0,650"),
+        ):
+            with self.subTest(arguments):
+                (picture, text), failed, _ = self.use("screenshot", **arguments)
+                self.assertFalse(failed)
+                self.assertEqual(base64.b64decode(picture["data"]).decode(), image)
+                self.assertEqual(text["text"], "screen Screen, 1440x900 points, " + note)
+
+    def test_click_and_scroll_reach_into_a_window(self):
+        self.mac.set("focused", 502)
+        for tool, arguments in (("click", {}), ("scroll", {"notches": 1}), ("scroll", {"pixels": 9, "flick": True, "duration": 20})):
+            for window, x, point in (("501", 10, (110, 220)), ("front", 200, (99.5, 669.5)), (None, 10, (10, 20))):
+                with self.subTest(tool=tool, window=window):
+                    _, failed, events = self.use(tool, x=x, y=20, window=window, **arguments)
+                    self.assertFalse(failed)
+                    self.assertEqual({tuple(e["point"]) for e in events if "point" in e}, {point})
+
+    def test_scroll_takes_every_option(self):
+        for arguments, events, text in (
+            ({"notches": 3}, [([0, -9], "line")], "scrolled 3"), ({"notches": -3, "axis": "horizontal"}, [([9, 0], "line")], "scrolled -3"),
+            ({"pixels": 40}, [([0, -40], "pixel")], "scrolled 40 px"),
+            ({"pixels": -40, "axis": "horizontal", "flick": True, "duration": 0}, [([40, 0], "pixel")], "scrolled -40 px"),
+        ):
+            with self.subTest(arguments):
+                content, failed, posted = self.use("scroll", **arguments)
+                self.assertEqual((content[0]["text"], failed, wheel(posted)), (text, False, events))
+
+    def test_a_wrong_option_is_an_error(self):
+        for tool, arguments, text in (
+            ("scroll", {}, "needs notches or pixels"), ("scroll", {"x": 10, "y": 20, "window": "501"}, "needs notches or pixels"),
+            ("scroll", {"notches": 1, "pixels": 1}, "not both"), ("scroll", {"notches": 1, "x": 10}, "y must be a number"),
+            ("click", {"x": 10, "y": 20, "window": "504"}, "minimized"), ("click", {"x": 10, "y": 20, "window": "front"}, "no front window"),
+            ("click", {"x": 10, "y": 20, "button": "middle"}, "button"), ("screenshot", {"region": [0, 0, 10, 10], "window": "501"}, "not both"),
+            ("screenshot", {"region": [0, 0, 0, 0]}, "region"),
+        ):
+            with self.subTest(tool=tool, **arguments):
+                content, failed, events = self.use(tool, **arguments)
+                self.assertTrue(failed)
+                self.assertIn(text, content[0]["text"])
+                self.assertEqual(events, [])
+
+    def test_the_windows_tool_gives_the_ids_that_the_other_tools_take(self):
+        content, failed, _ = self.use("windows")
+        self.assertFalse(failed)
+        self.assertEqual(content[0]["text"].splitlines()[0], '501 Notes "Whole" [100, 200, 800, 600]')
+        self.assertFalse(self.use("click", x=10, y=20, window=content[0]["text"].split()[0])[1])
+
+    def test_the_tools_can_be_called_as_they_are_listed(self):
+        tools = {t["name"]: t["inputSchema"] for t in self.talk(b'{"id":1,"method":"tools/list"}')[0]["result"]["tools"]}
+        self.assertNotIn("required", tools["scroll"])
+        self.assertLessEqual({"notches", "pixels", "axis", "flick", "duration", "x", "y", "window"}, set(tools["scroll"]["properties"]))
+        self.assertLessEqual({"native", "region", "window"}, set(tools["screenshot"]["properties"]))
+        self.assertIn("window", tools["click"]["properties"])
+        self.assertIn("windows", tools)
 
 
 if __name__ == "__main__":

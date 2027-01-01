@@ -5,7 +5,7 @@ local types = hs.eventtap.event.types
 local props = hs.eventtap.event.properties
 
 M.TAG = 0x6d616368
-M.VERSION = "0.2.0"
+M.VERSION = "0.3.0"
 
 local HOME = os.getenv("HOME")
 local STATE_DIR = HOME .. "/.local/state/machands"
@@ -45,6 +45,9 @@ local HELPER_HEIGHTS = 100
 local ASK_SHARE = 3
 local CLIENT_GONE = 3
 local MAX_CLICKS = 3
+local LINES_PER_NOTCH = 3
+local FLICK_STEP = 0.01
+local FLICK_DECAY = 5
 local JOB_TTL = 120
 local PASSWORD_FIELD = "AXSecureTextField"
 local TREE_SWITCH = "AXManualAccessibility"
@@ -62,6 +65,7 @@ local refBase = 0
 local treeBases = {}
 local jobs = {}
 local typing = nil
+local flicking = nil
 local helperHeight = 0
 local askHolderAfter = 0
 local opening = nil
@@ -552,15 +556,16 @@ local function walkTree(s, root, done)
   done(nodes, found, base, capped, now() - started)
 end
 
-local function captureTo(s, path, format, logical)
-  local img = s.screen:snapshot()
+local function captureTo(s, path, format, logical, area)
+  local part = area and { x = area[1], y = area[2], w = area[3], h = area[4] }
+  local img = s.screen:snapshot(part)
   if not img then error("the screen could not be captured (Screen Recording off, or the display asleep)") end
-  local f = s.screen:fullFrame()
+  local f = part or s.screen:fullFrame()
   local scale = logical and 1 or ((s.screen:currentMode() or {}).scale or 1)
   local w, h = math.floor(f.w * scale + 0.5), math.floor(f.h * scale + 0.5)
   if logical then img = img:bitmapRepresentation({ w = w, h = h }) end
   if not img:saveToFile(path, true, format) then error("could not write " .. path) end
-  return w, h
+  return w, h, scale
 end
 
 local function stillDriven(job)
@@ -583,6 +588,7 @@ local function refuseInput(s, job)
     error(string.format("refused: %s %.0fs ago (input resumes %ds after that)", cooloff.why, quiet, COOLOFF))
   end
   if typing and typing ~= job and stillDriven(typing) then error("refused: another text is still being typed") end
+  if flicking and flicking ~= job and stillDriven(flicking) then error("refused: a flick is still running") end
   if opening and opening ~= job and stillDriven(opening) then
     error("refused: " .. opening.awaits .. " is still being brought to the front")
   end
@@ -606,6 +612,129 @@ local function number(v, name)
   local n = tonumber(v)
   if not n then error(name .. " must be a number") end
   return n
+end
+
+local function jsonText(value)
+  if type(value) == "number" then return string.format("%.14g", value) end
+  return string.sub(json.encode({ value }), 2, -2)
+end
+
+local function wrong(req, name, wanted)
+  error(string.format('"%s" is %s, not %s', name, jsonText(req[name]), wanted))
+end
+
+local function whole(req, name, low, high)
+  local n = type(req[name]) == "number" and math.tointeger(req[name])
+  if not n or n < low or n > high then wrong(req, name, string.format("a whole number from %d to %d", low, high)) end
+  return n
+end
+
+local function wholePixels(req)
+  local v = req.pixels
+  if type(v) ~= "number" or not (v >= -100000 and v <= 100000) then wrong(req, "pixels", "a number from -100000 to 100000") end
+  return math.tointeger(v) or error('"pixels" is ' .. jsonText(v) .. ", and the Mac scrolls whole px only")
+end
+
+local function placeOf(s, address)
+  local id, bounds = tonumber(address), nil
+  for _, w in ipairs(hs.window.list(true)) do
+    if w.kCGWindowNumber == id then bounds = w.kCGWindowBounds end
+  end
+  if not bounds then
+    if not hs.window.get(id) then error("no window " .. tostring(address)) end
+    error("window " .. tostring(address) .. " is minimized, hidden or on another Space")
+  end
+  local screen = s.screen:fullFrame()
+  local x, y = toLocal(s.screen, bounds.X, bounds.Y)
+  local left, top = math.ceil(math.max(x, 0)), math.ceil(math.max(y, 0))
+  local right, bottom = math.floor(math.min(x + bounds.Width, screen.w)), math.floor(math.min(y + bounds.Height, screen.h))
+  if left >= right or top >= bottom then error("no part of window " .. tostring(address) .. " is on " .. s.screen:name()) end
+  return {
+    address = string.format("%d", id), frame = { x, y, bounds.Width, bounds.Height },
+    visible = { left, top, right - left, bottom - top },
+  }
+end
+
+local function isInWindow(req)
+  if req.origin ~= nil and req.origin ~= "monitor" and req.origin ~= "window" then wrong(req, "origin", '"monitor" or "window"') end
+  if req.address ~= nil and req.origin ~= "window" then error('a point in the window with an "address" needs "origin": "window"') end
+  return req.origin == "window"
+end
+
+local function frontAddress()
+  local w = frontWindow()
+  return w and w:id() or error("there is no front window to point in")
+end
+
+local function pointOnScreen(s, req, optional)
+  local place = isInWindow(req) and placeOf(s, req.address == nil and frontAddress() or req.address)
+  if optional and req.x == nil and req.y == nil then return nil end
+  local x, y = number(req.x, "x"), number(req.y, "y")
+  if not place then return x, y end
+  local left, top, width, height = table.unpack(place.visible)
+  local onX, onY = place.frame[1] + x, place.frame[2] + y
+  if not (onX >= left and onX < left + width and onY >= top and onY < top + height) then
+    error(string.format("%s, %s is outside the visible part of the %sx%s window", jsonText(x), jsonText(y), jsonText(place.frame[3]), jsonText(place.frame[4])))
+  end
+  return onX, onY
+end
+
+local STRICT_AMOUNTS = {
+  notches = function(req) return whole(req, "notches", -1000, 1000) end,
+  pixels = wholePixels,
+  lines = function(req) return -whole(req, "lines", -3000, 3000) end,
+}
+
+local LENIENT_AMOUNTS = {
+  notches = function(req) return math.floor(tonumber(req.notches) or 0) end,
+  lines = function(req) return -math.floor(number(req.lines, "lines")) end,
+}
+
+local function scrollUnit(req)
+  local unit
+  for _, name in ipairs({ "notches", "pixels", "lines" }) do
+    if req[name] ~= nil then
+      if unit then error(string.format('a scroll takes "%s" or "%s", not both', unit, name)) end
+      unit = name
+    end
+  end
+  return unit
+end
+
+local function parseScroll(req)
+  local unit = scrollUnit(req)
+  if req.axis == nil and req.pixels == nil and req.flick == nil and req.duration == nil then
+    unit = unit or "notches"
+    return { horizontal = false, unit = unit, amount = LENIENT_AMOUNTS[unit](req) }
+  end
+  local horizontal = req.axis == "horizontal"
+  if not horizontal and req.axis ~= nil and req.axis ~= "vertical" then wrong(req, "axis", '"vertical" or "horizontal"') end
+  if not unit then error('a scroll needs "notches" or "pixels"') end
+  local scroll = { horizontal = horizontal, unit = unit, amount = STRICT_AMOUNTS[unit](req) }
+  if req.flick ~= nil and type(req.flick) ~= "boolean" then wrong(req, "flick", "true or false") end
+  if not req.flick then
+    if req.duration ~= nil then error('"duration" needs "flick": true') end
+    return scroll
+  end
+  if unit ~= "pixels" then error(string.format('"flick" needs "pixels", not "%s"', unit)) end
+  scroll.duration = (req.duration == nil and 1000 or whole(req, "duration", 0, 10000)) / 1000
+  return scroll
+end
+
+local function postScroll(scroll, amount)
+  local offset = -amount * (scroll.unit == "notches" and LINES_PER_NOTCH or 1)
+  local offsets = scroll.horizontal and { offset, 0 } or { 0, offset }
+  post(hs.eventtap.event.newScrollEvent(offsets, {}, scroll.unit == "pixels" and "pixel" or "line"))
+end
+
+local AMOUNT_NAMES = { notches = "", pixels = " px", lines = " lines" }
+
+local function scrollCaption(req)
+  local ok, scroll = pcall(parseScroll, req)
+  if not ok then return "scroll" end
+  local directions = scroll.horizontal and { "left", "right" } or { "up", "down" }
+  return string.format("%s %s %.0f%s", scroll.duration and "flick" or "scroll", directions[scroll.amount < 0 and 1 or 2],
+    math.abs(scroll.amount), AMOUNT_NAMES[scroll.unit])
 end
 
 local function focusMayMove()
@@ -738,8 +867,9 @@ local function typeChar(s, ch)
   if string.find(ch, "%c") then focusMayMove() end
 end
 
-local function typedCount(job)
-  return job.length and string.format("typed %d of %d characters", job.typed, job.length)
+local function progress(job)
+  if job.length then return string.format("typed %d of %d characters", job.typed, job.length) end
+  return job.pixels and string.format("scrolled %d of %d px", math.abs(job.scrolled), math.abs(job.pixels))
 end
 
 local function rest(job, delay)
@@ -938,6 +1068,14 @@ local function plainError(err)
   return (tostring(err):gsub("^.-:%d+: ", ""))
 end
 
+local function counted(job, work)
+  return function(...)
+    local ok, result = pcall(work, ...)
+    if not ok then error(plainError(result) .. "; " .. progress(job), 0) end
+    return result
+  end
+end
+
 local function startJob(work, driven)
   local id = newId("j")
   local job = driven or {}
@@ -1000,21 +1138,49 @@ function ops.state(req)
   }
 end
 
+local EXTENSIONS = { jpeg = "jpg", png = "png" }
+
+local function regionOf(s, req)
+  local screen, region = s.screen:fullFrame(), {}
+  for i = 1, 4 do
+    local v = type(req.region) == "table" and #req.region == 4 and req.region[i]
+    region[i] = type(v) == "number" and v > -math.huge and v < math.huge and math.floor(v + 0.5) or nil
+  end
+  local x, y, w, h = table.unpack(region, 1, 4)
+  if not (x and y and w and h and x >= 0 and y >= 0 and w > 0 and h > 0 and x + w <= screen.w and y + h <= screen.h) then
+    wrong(req, "region", string.format("the [x, y, width, height] of a part of the %sx%s screen", jsonText(screen.w), jsonText(screen.h)))
+  end
+  return region
+end
+
+local function captured(s, req)
+  if req.address ~= nil and req.region ~= nil then error('a screenshot takes an "address" or a "region", not both') end
+  if req.region ~= nil then return { region = regionOf(s, req) } end
+  if req.address == nil then return {} end
+  local place = placeOf(s, req.address)
+  return { address = place.address, frame = place.frame, region = place.visible }
+end
+
 function ops.screenshot(req)
   local s = session(req)
-  local format = req.format == "jpeg" and "jpeg" or "png"
-  local path = req.path or (STATE_DIR .. "/" .. newId("shot") .. "." .. (format == "jpeg" and "jpg" or "png"))
+  local format = req.format == nil and "png" or req.format
+  if not EXTENSIONS[format] then wrong(req, "format", '"jpeg" or "png"') end
+  local capture = captured(s, req)
+  local path = req.path or (STATE_DIR .. "/" .. newId("shot") .. "." .. EXTENSIONS[format])
   local job = newId("j")
   jobs[job] = { started = now() }
   local shown = overlay
   if shown then shown.canvas:hide() end
   jobs[job].timer = hs.timer.doAfter(shown and CAPTURE_SETTLE or 0, function()
-    local ok, w, h = pcall(captureTo, s, path, format, req.logical)
+    local ok, w, h, scale = pcall(captureTo, s, path, format, req.logical, capture.region)
     if shown and overlay == shown then shown.canvas:show() end
     if not jobs[job] then return end
     jobs[job].timer = nil
     if ok then
-      jobs[job].result = { ok = true, path = path, width = w, height = h, format = format }
+      jobs[job].result = {
+        ok = true, path = path, width = w, height = h, format = format, scale = scale,
+        address = capture.address, frame = capture.frame, region = capture.region,
+      }
     else
       jobs[job].result = { ok = false, error = tostring(w) }
     end
@@ -1137,29 +1303,56 @@ function ops.click(req)
   local s = session(req)
   refuseInput(s)
   local count = math.min(MAX_CLICKS, math.max(1, math.floor(tonumber(req.count) or 1)))
-  click(s, number(req.x, "x"), number(req.y, "y"), req.button == "right" and "right" or "left", count)
+  local button = req.button == nil and "left" or req.button
+  if button ~= "left" and button ~= "right" then wrong(req, "button", '"left" or "right"') end
+  local x, y = pointOnScreen(s, req)
+  click(s, x, y, button, count)
   return {}
 end
 
 function ops.move(req)
   local s = session(req)
   refuseInput(s)
-  local x, y = number(req.x, "x"), number(req.y, "y")
+  if req.steps ~= nil or req.duration ~= nil then error('the pointer of a Mac jumps, so move takes no "steps" or "duration"') end
+  local x, y = pointOnScreen(s, req)
   aimed(s, x, y)
   post(mouseEvent(types.mouseMoved, toGlobal(s.screen, x, y)))
   return {}
 end
 
+local function shareScrolled(elapsed, duration)
+  if elapsed >= duration then return 1 end
+  return (1 - math.exp(-FLICK_DECAY * elapsed / duration)) / (1 - math.exp(-FLICK_DECAY))
+end
+
+local function flick(s, job, scroll)
+  flicking = job
+  local started, share = now(), 0
+  while share < 1 do
+    pause(s, job, FLICK_STEP)
+    share = math.max(share, shareScrolled(now() - started, scroll.duration))
+    local due = math.floor(scroll.amount * share + 0.5)
+    if due ~= job.scrolled then
+      postScroll(scroll, due - job.scrolled)
+      job.scrolled = due
+    end
+  end
+end
+
 function ops.scroll(req)
   local s = session(req)
   refuseInput(s)
-  if req.x and req.y then
-    local x, y = number(req.x, "x"), number(req.y, "y")
+  local scroll = parseScroll(req)
+  local x, y = pointOnScreen(s, req, true)
+  if x then
     aimed(s, x, y)
     post(mouseEvent(types.mouseMoved, toGlobal(s.screen, x, y)))
   end
-  local lines = req.lines and math.floor(number(req.lines, "lines")) or -math.floor(tonumber(req.notches) or 0) * 3
-  post(hs.eventtap.event.newScrollEvent({ 0, lines }, {}, "line"))
+  if scroll.duration then
+    local job = { what = "flick", driver = s, pixels = scroll.amount, scrolled = 0 }
+    return startJob(counted(job, function() flick(s, job, scroll) end), job)
+  end
+  postScroll(scroll, scroll.amount)
   return {}
 end
 
@@ -1220,14 +1413,7 @@ function ops.type(req)
   local length = utf8.len(text)
   if length == nil then error("text is not valid UTF-8") end
   local job = { what = "typing", limit = TYPE_LIMIT, typed = 0, length = length, askAgain = 0 }
-  local function counted(work)
-    return function(...)
-      local ok, result = pcall(work, ...)
-      if not ok then error(plainError(result) .. "; " .. typedCount(job), 0) end
-      return result
-    end
-  end
-  return counted(function()
+  return counted(job, function()
     local s = session(req)
     job.driver = s
     local _, breaks = string.gsub(text, "%c", "")
@@ -1237,7 +1423,7 @@ function ops.type(req)
     end
     job.fieldWait = math.min(FIELD_LIMIT, TYPE_SECONDS - seconds + FIELD_SPARE)
     refuseInput(s)
-    return startJob(counted(function()
+    return startJob(counted(job, function()
       local ok, result = pcall(typeText, s, job, text)
       if ok then return result end
       if settling then settleSoon() end
@@ -1389,7 +1575,7 @@ function ops.result(req)
   local j = jobs[req.job]
   if not j then error("no job " .. tostring(req.job)) end
   if j.driver and not j.result and not stillDriven(j) then
-    local count = typedCount(j)
+    local count = progress(j)
     error("the " .. j.what .. " stopped: " .. j.ended .. (count and "; " .. count or ""))
   end
   j.polled = now()
@@ -1404,7 +1590,7 @@ end
 function ops.cancel(req)
   local job = jobs[req.job]
   dropJob(req.job or "", "its client gave up")
-  return { count = job and typedCount(job) }
+  return { count = job and progress(job) }
 end
 
 function ops.doctor()
@@ -1417,12 +1603,18 @@ function ops.doctor()
   }
 end
 
+local function pointCaption(verb)
+  return function(r)
+    return string.format("%s %.0f, %.0f%s", verb, tonumber(r.x) or 0, tonumber(r.y) or 0, r.origin == "window" and " in the window" or "")
+  end
+end
+
 local CAPTIONS = {
-  click = function(r) return string.format("click %.0f, %.0f", tonumber(r.x) or 0, tonumber(r.y) or 0) end,
-  move = function(r) return string.format("move to %.0f, %.0f", tonumber(r.x) or 0, tonumber(r.y) or 0) end,
+  click = pointCaption("click"),
+  move = pointCaption("move to"),
   key = function(r) return "key " .. tostring(r.combo) end,
   type = function(r) return string.format("type %d characters", type(r.text) == "string" and (utf8.len(r.text) or 0) or 0) end,
-  scroll = function(r) return "scroll " .. tostring(r.notches or r.lines) end,
+  scroll = scrollCaption,
   launch = function(r) return "open " .. tostring(r.app) end,
   ax_press = function() return "press" end,
   ax_set_value = function() return "set a value" end,

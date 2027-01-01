@@ -3,21 +3,28 @@
 Accessibility grants. Coordinates are logical points of the driven screen, origin top left.
 
   machands doctor                      what this Mac can and cannot do
-  machands shot [--out F] [--native]   capture the screen to a file and print its path
-  machands click X Y [--right] [--double]
-  machands move X Y
+  machands shot [--out F] [--native] [--region X Y W H | --window ID]
+                                       capture the screen, a region or a window to a file, and print
+                                       its path, its size and the screen point of a part's top left
+  machands click X Y [--right] [--double] [--window [ID]]
+  machands move X Y [--window [ID]]    with --window, X Y count from the top left of that window, or
+                                       of the front window without an ID
   machands type TEXT                   into the window that open, click, key or press put in front;
                                        refused if another has the focus: click the window or open
                                        its app again, then send the text. Exit code 3 means that all
                                        of it was sent but no focused text field was named, so look at
                                        the screen before you type again
   machands key COMBO                   e.g. cmd+space, return, cmd+shift+t
-  machands scroll NOTCHES [--at X Y]   positive scrolls down
+  machands scroll [NOTCHES] [--horizontal] [--pixels N] [--flick] [--duration MS]
+                  [--at X Y] [--window [ID]]
+                                       positive scrolls down or right; --pixels goes instead of
+                                       NOTCHES, and --flick spreads it over --duration (1000);
+                                       --window says what --at counts from
   machands tree [--all] [--json]       labelled controls of the front app, with ids
   machands press ID                    AXPress the element ID from the last tree
   machands focused                     the focused text field
   machands state                       front window, cursor, takeover
-  machands windows                     on-screen windows, front first
+  machands windows                     on-screen windows with their IDs, front first
   machands open APP [URL]              returns once a window of APP is in front; if URL brings no new
                                        window (a new tab, for example) it says so, and type is
                                        refused until you click where the text should go
@@ -49,8 +56,9 @@ STOP_FILE = os.path.join(STATE_DIR, "stop")
 POLL = 0.03
 JOB_TIMEOUT = 30.0
 MAX_REQUEST = 16 << 20
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 EXIT_UNCONFIRMED = 3
+FRONT = "front"
 
 
 class HandsError(RuntimeError):
@@ -176,6 +184,13 @@ class Session:
             "op": "hello", "client": self.client, "monitor": self.monitor, "quiet": self.quiet, "takeover": takeover,
         })
         self.id = self.hello["session"]
+        loaded = self.hello.get("version")
+        if loaded != VERSION:
+            self.close()
+            raise HandsError(
+                "machands is version %s, but the machands.lua loaded in Hammerspoon is version %s; install both files of one "
+                "version, reload the Hammerspoon config, and restart a running serve or mcp" % (VERSION, loaded or "unknown")
+            )
 
     def __call__(self, op, **args):
         try:
@@ -251,6 +266,22 @@ def outline(tree, monitor, everything=False):
     return "\n".join(lines)
 
 
+def window_lines(windows):
+    return ["%s %s %s %s" % (w["address"], w["class"], json.dumps(w["title"]), w["frame"]) for w in windows]
+
+
+def in_window(window):
+    if window is None:
+        return {}
+    return {"origin": "window", "address": None if window == FRONT else window}
+
+
+def scroll(session, window, **args):
+    if args.get("notches") is None and args.get("pixels") is None:
+        raise HandsError("a scroll needs notches or pixels")
+    session("scroll", **args, **in_window(window))
+
+
 def describe_state(state):
     win = state.get("window") or {}
     parts = [
@@ -319,7 +350,8 @@ def serve(monitor):
                     session = Session("jev", monitor, listeners=(stdout,))
                 args = {k: v for k, v in req.items() if k not in ("op", "session", "path")}
                 if op == "screenshot":
-                    args.setdefault("format", "jpeg")
+                    if args.get("format") is None:
+                        args["format"] = "jpeg"
                     reply = session("screenshot", **args)
                     blob = read_and_remove(reply.pop("path"))
                     write_frame(stdout, dict(reply, ok=True), blob)
@@ -336,15 +368,28 @@ def serve(monitor):
 
 
 
+WINDOW_ORIGIN = {
+    "type": "string", "description": 'count x and y from the top left of this window: an id from the windows tool, or "front"',
+}
 TOOLS = [
     {
         "name": "screenshot",
-        "description": "Capture the Mac's screen. The image is in logical points, so a pixel in it is the coordinate to click. Hammerspoon hides its own overlay for the capture.",
-        "inputSchema": {"type": "object", "properties": {"native": {"type": "boolean", "description": "full Retina resolution instead of points"}}},
+        "description": "Capture the Mac's screen, or the part of it in a region or a window. The image is in logical points, so a pixel in a capture of the whole screen is the coordinate to click. In a capture of a part, add the screen point of the top left pixel, which the reply names. With native, first divide the pixel by the px per point in the reply. A capture of a window shows what is on the screen there, also another window that covers it. Hammerspoon hides its own overlay for the capture.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "native": {"type": "boolean", "description": "full Retina resolution instead of points"},
+                "region": {
+                    "type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4,
+                    "description": "[x, y, width, height] in screen points, wholly on the screen",
+                },
+                "window": {"type": "string", "description": "a window id from the windows tool, instead of a region"},
+            },
+        },
     },
     {
         "name": "click",
-        "description": "Click at x,y in screen points (the screenshot's pixels). Refused after the owner touches the mouse or keyboard, while the stop file exists, or while the screen is locked.",
+        "description": "Click at x,y in screen points (the pixels of a screenshot of the whole screen), or in points of a window. Refused after the owner touches the mouse or keyboard, while the stop file exists, or while the screen is locked.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -352,6 +397,7 @@ TOOLS = [
                 "y": {"type": "number"},
                 "button": {"type": "string", "enum": ["left", "right"]},
                 "count": {"type": "integer", "minimum": 1, "maximum": 3},
+                "window": WINDOW_ORIGIN,
             },
             "required": ["x", "y"],
         },
@@ -368,11 +414,19 @@ TOOLS = [
     },
     {
         "name": "scroll",
-        "description": "Scroll by notches (positive is down), over x,y when given.",
+        "description": "Scroll by notches or by pixels (positive is down or right), over x,y when given and else where the pointer is. A flick spreads the pixels over the duration, starts fast and slows down.",
         "inputSchema": {
             "type": "object",
-            "properties": {"notches": {"type": "integer"}, "x": {"type": "number"}, "y": {"type": "number"}},
-            "required": ["notches"],
+            "properties": {
+                "notches": {"type": "integer"},
+                "pixels": {"type": "integer", "minimum": -100000, "maximum": 100000, "description": "instead of notches"},
+                "axis": {"type": "string", "enum": ["vertical", "horizontal"]},
+                "flick": {"type": "boolean", "description": "needs pixels"},
+                "duration": {"type": "integer", "minimum": 0, "maximum": 10000, "description": "of a flick, in ms (1000)"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "window": WINDOW_ORIGIN,
+            },
         },
     },
     {
@@ -391,6 +445,11 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "windows",
+        "description": "The on-screen windows, front first: id, app, title and frame [x, y, width, height] in screen points.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "open_app",
         "description": "Open or bring forward an app by name (System Settings, Chromium, Finder), optionally with a URL or a file path. Returns once its window is in front, or fails after 20 seconds. type_text then types only into that window. With a URL or file it waits up to 2 seconds for a new window. If none comes, for example because it opened as a new tab, the reply says so and type_text is refused until you have looked at the screen and clicked where the text should go. An app that shows a splash or start window first can still be taken for ready too early, so check the window in the reply.",
         "inputSchema": {"type": "object", "properties": {"app": {"type": "string"}, "url": {"type": "string"}}, "required": ["app"]},
@@ -401,16 +460,18 @@ TOOLS = [
 def run_tool(name, args):
     with Session("mcp", listeners=(sys.stdout,)) as s:
         if name == "screenshot":
-            reply = s("screenshot", format="jpeg", logical=not args.get("native"))
+            reply = s("screenshot", format="jpeg", logical=not args.get("native"), region=args.get("region"), address=args.get("window"))
             data = read_and_remove(reply["path"])
             m = s.hello["monitor"]
-            note = "screen %s, %gx%g points, image %dx%d" % (m["name"], m["width"], m["height"], reply["width"], reply["height"])
+            left, top = reply.get("region", [0, 0])[:2]
+            note = "screen %s, %gx%g points, image %dx%d, %g px per point, the top left pixel is the screen point %g,%g" % (
+                m["name"], m["width"], m["height"], reply["width"], reply["height"], reply["scale"], left, top)
             return [
                 {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": "image/jpeg"},
                 {"type": "text", "text": note},
             ]
         if name == "click":
-            s("click", x=args["x"], y=args["y"], button=args.get("button", "left"), count=args.get("count", 1))
+            s("click", x=args["x"], y=args["y"], button=args.get("button", "left"), count=args.get("count", 1), **in_window(args.get("window")))
             return [{"type": "text", "text": "clicked " + describe_state(s("state"))}]
         if name == "type_text":
             s("type", text=args["text"])
@@ -419,8 +480,9 @@ def run_tool(name, args):
             s("key", combo=args["combo"])
             return [{"type": "text", "text": "pressed " + args["combo"]}]
         if name == "scroll":
-            s("scroll", **{k: args[k] for k in ("notches", "x", "y") if k in args})
-            return [{"type": "text", "text": "scrolled %s" % args["notches"]}]
+            scroll(s, args.get("window"), **{k: args.get(k) for k in ("notches", "pixels", "axis", "flick", "duration", "x", "y")})
+            amount = args["notches"] if args.get("pixels") is None else "%s px" % args["pixels"]
+            return [{"type": "text", "text": "scrolled %s" % amount}]
         if name == "tree":
             return [{"type": "text", "text": outline(s("tree"), s.hello["monitor"], args.get("all", False))}]
         if name == "press":
@@ -428,6 +490,8 @@ def run_tool(name, args):
             return [{"type": "text", "text": "pressed" if done else "the element refused AXPress; click its centre instead"}]
         if name == "state":
             return [{"type": "text", "text": describe_state(s("state"))}]
+        if name == "windows":
+            return [{"type": "text", "text": "\n".join(window_lines(s("windows")["windows"])) or "no windows on the screen"}]
         if name == "open_app":
             note = s("launch", app=args["app"], url=args.get("url")).get("note")
             return [{"type": "text", "text": "\n".join(([note] if note else []) + [describe_state(s("state"))])}]
@@ -459,7 +523,7 @@ def mcp():
                 "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "machands", "version": VERSION},
-                "instructions": "Computer use on this Mac through Hammerspoon. Coordinates are screen points; the screenshot tool returns an image whose pixels are points. Prefer tree plus press for controls, screenshot plus click otherwise. When the owner uses the mouse or keyboard, input is refused until 5 seconds pass without them; wait and retry rather than working around it. Password fields and secure input are always the owner's.",
+                "instructions": "Computer use on this Mac through Hammerspoon. Coordinates are screen points, and so are the pixels of a screenshot of the whole screen; for a region, a window or native resolution, the reply says how a pixel becomes a point. Prefer tree plus press for controls, screenshot plus click otherwise. When the owner uses the mouse or keyboard, input is refused until 5 seconds pass without them; wait and retry rather than working around it. Password fields and secure input are always the owner's.",
             }})
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": mid, "result": {}})
@@ -486,6 +550,8 @@ def main(argv=None):
     shot.add_argument("--out")
     shot.add_argument("--native", action="store_true")
     shot.add_argument("--png", action="store_true")
+    shot.add_argument("--region", nargs=4, type=float, metavar=("X", "Y", "W", "H"))
+    shot.add_argument("--window", metavar="ID")
     for name in ("click", "move"):
         c = sub.add_parser(name)
         c.add_argument("x", type=float)
@@ -493,11 +559,17 @@ def main(argv=None):
         if name == "click":
             c.add_argument("--right", action="store_true")
             c.add_argument("--double", action="store_true")
+        c.add_argument("--window", nargs="?", const=FRONT, metavar="ID")
     sub.add_parser("type").add_argument("text")
     sub.add_parser("key").add_argument("combo")
     sc = sub.add_parser("scroll")
-    sc.add_argument("notches", type=int)
-    sc.add_argument("--at", nargs=2, type=float)
+    sc.add_argument("notches", type=int, nargs="?")
+    sc.add_argument("--horizontal", action="store_true")
+    sc.add_argument("--pixels", type=float)
+    sc.add_argument("--flick", action="store_true")
+    sc.add_argument("--duration", type=float, metavar="MS")
+    sc.add_argument("--at", nargs=2, type=float, default=(None, None), metavar=("X", "Y"))
+    sc.add_argument("--window", nargs="?", const=FRONT, metavar="ID")
     tr = sub.add_parser("tree")
     tr.add_argument("--all", action="store_true")
     tr.add_argument("--json", action="store_true")
@@ -542,21 +614,22 @@ def main(argv=None):
                 fmt = "png" if a.png else "jpeg"
                 ext = "png" if a.png else "jpg"
                 out = a.out or os.path.join(STATE_DIR, "shot-%d.%s" % (int(time.time()), ext))
-                r = s("screenshot", format=fmt, logical=not a.native, path=os.path.abspath(out))
-                print("%s %dx%d" % (r["path"], r["width"], r["height"]))
+                r = s("screenshot", format=fmt, logical=not a.native, path=os.path.abspath(out), region=a.region, address=a.window)
+                part = " at %g,%g" % tuple(r["region"][:2]) if "region" in r else ""
+                print("%s %dx%d%s" % (r["path"], r["width"], r["height"], part))
             elif a.cmd == "click":
-                s("click", x=a.x, y=a.y, button="right" if a.right else "left", count=2 if a.double else 1)
+                s("click", x=a.x, y=a.y, button="right" if a.right else "left", count=2 if a.double else 1, **in_window(a.window))
             elif a.cmd == "move":
-                s("move", x=a.x, y=a.y)
+                s("move", x=a.x, y=a.y, **in_window(a.window))
             elif a.cmd == "type":
                 s("type", text=a.text)
             elif a.cmd == "key":
                 s("key", combo=a.combo)
             elif a.cmd == "scroll":
-                args = {"notches": a.notches}
-                if a.at:
-                    args.update(x=a.at[0], y=a.at[1])
-                s("scroll", **args)
+                scroll(
+                    s, a.window, notches=a.notches, pixels=a.pixels, axis="horizontal" if a.horizontal else None,
+                    flick=a.flick or None, duration=a.duration, x=a.at[0], y=a.at[1],
+                )
             elif a.cmd == "tree":
                 t = s("tree")
                 print(json.dumps(t, indent=1) if a.json else outline(t, s.hello["monitor"], a.all))
@@ -567,8 +640,8 @@ def main(argv=None):
             elif a.cmd == "state":
                 print(describe_state(s("state")))
             elif a.cmd == "windows":
-                for w in s("windows")["windows"]:
-                    print("%s %s %s %s" % (w["address"], w["class"], json.dumps(w["title"]), w["frame"]))
+                for line in window_lines(s("windows")["windows"]):
+                    print(line)
             elif a.cmd == "open":
                 note = s("launch", app=a.app, url=a.url).get("note")
                 if note:
