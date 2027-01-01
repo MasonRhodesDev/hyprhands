@@ -12,12 +12,13 @@
 
 use crate::hypr::Instance;
 use crate::draw::Rgba;
-use crate::keymap::{Combo, KEYCODE_BASE, Keymap};
+use crate::keymap::{self, Combo, KEYCODE_BASE, Keymap};
 use crate::layout::{self, Layout};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::Value;
-use xkbcommon::xkb;
+use std::collections::BTreeSet;
+use xkbcommon::xkb::{self, Keysym, keysyms};
 
 /// Hyprland's modifier mask bits, in its own names.
 const MASK: [(u32, &str); 8] = [
@@ -86,20 +87,51 @@ impl Bind {
         if self.mouse || !self.submap.is_empty() {
             return false;
         }
-        let mut ours: Vec<&str> = self.mods.iter().copied().filter(|m| !LOCKS.contains(m)).collect();
-        let mut theirs: Vec<&str> = combo.mods.iter().map(|m| if *m == "altgr" { "mod5" } else { m }).collect();
-        ours.sort_unstable();
-        theirs.sort_unstable();
-        let code = km.codes["KEY"] + KEYCODE_BASE;
-        let named = layout::real(xkb::keysym_from_name(&self.key, xkb::KEYSYM_CASE_INSENSITIVE));
-        let hit = self.keycode == code || named.is_some_and(|sym| sym == combo.keysym || Some(sym) == layout.unmodified(code));
-        ours == theirs && hit
+        let mut held = BTreeSet::new();
+        for name in &combo.mods {
+            let on_press = !self.release && self.sits_on(km.codes[&format!("M_{name}")], keymap::modifier_keysym(name), &held, layout);
+            if on_press {
+                return true;
+            }
+            held.insert(if *name == "altgr" { "mod5" } else { name });
+        }
+        self.sits_on(km.codes["KEY"], Some(combo.keysym), &held, layout)
+    }
+
+    fn sits_on(&self, evdev_code: u32, sent: Option<Keysym>, held: &BTreeSet<&str>, layout: &Layout) -> bool {
+        let code = evdev_code + KEYCODE_BASE;
+        let wanted: BTreeSet<&str> = self.mods.iter().copied().filter(|m| !LOCKS.contains(m)).collect();
+        let named = self.keysym();
+        [sent, layout.unmodified(code)].into_iter().any(|sym| {
+            let mut mods = held.clone();
+            mods.extend(sym.and_then(own_modifier));
+            mods == wanted && (self.keycode == code || (named.is_some() && named == sym))
+        })
+    }
+
+    fn keysym(&self) -> Option<Keysym> {
+        let name = match self.key.to_ascii_uppercase().as_str() {
+            "CTRL_L" => "Control_L",
+            "CTRL_R" => "Control_R",
+            _ => &self.key,
+        };
+        layout::real(xkb::keysym_from_name(name, xkb::KEYSYM_CASE_INSENSITIVE))
     }
 
     pub fn label(&self) -> String {
         let mut parts: Vec<String> = self.mods.iter().map(|m| m.to_uppercase()).collect();
         parts.push(if self.key.is_empty() { format!("code:{}", self.keycode) } else { self.key.clone() });
         parts.join("+")
+    }
+}
+
+fn own_modifier(sym: Keysym) -> Option<&'static str> {
+    match sym.raw() {
+        keysyms::KEY_Shift_L | keysyms::KEY_Shift_R => Some("shift"),
+        keysyms::KEY_Control_L | keysyms::KEY_Control_R => Some("ctrl"),
+        keysyms::KEY_Alt_L | keysyms::KEY_Alt_R => Some("alt"),
+        keysyms::KEY_Super_L | keysyms::KEY_Super_R => Some("super"),
+        _ => None,
     }
 }
 
@@ -114,14 +146,21 @@ pub struct Config {
 
 impl Config {
     pub fn load(instance: &Instance) -> Result<Self> {
-        let binds = instance.query("binds")?.as_array().map(|a| a.iter().map(Bind::from_json).collect()).unwrap_or_default();
+        Self::read(|command| instance.query(command))
+    }
+
+    fn read(query: impl Fn(&str) -> Result<Value>) -> Result<Self> {
+        let binds = query("binds")?.as_array().context("Hyprland did not list its binds")?.iter().map(Bind::from_json).collect();
         let mut options = serde_json::Map::new();
-        for name in OPTIONS.into_iter().chain(layout::OPTIONS) {
-            if let Ok(v) = instance.query(&format!("getoption {name}")) {
+        for name in OPTIONS {
+            if let Ok(v) = query(&format!("getoption {name}")) {
                 options.insert(name.to_owned(), v);
             }
         }
-        let keyboards = instance.query("devices").ok().and_then(|d| d["keyboards"].as_array().cloned()).unwrap_or_default();
+        for name in layout::OPTIONS {
+            options.insert(name.to_owned(), query(&format!("getoption {name}"))?);
+        }
+        let keyboards = query("devices").ok().and_then(|d| d["keyboards"].as_array().cloned()).unwrap_or_default();
         let layout = Layout::load(&options)?;
         Ok(Self { binds, options, keyboards, layout })
     }
@@ -189,6 +228,57 @@ mod tests {
         assert!(swallowed(&c, "altgr+e").is_some());
         let german = Config { layout: layout::named("de", ""), ..cfg() };
         assert_eq!(swallowed(&german, "ctrl+alt+shift+v").unwrap().keycode, 55);
+    }
+
+    fn with_bind(bind: Value) -> Config {
+        Config { binds: vec![Bind::from_json(&bind)], ..cfg() }
+    }
+
+    #[test]
+    fn a_press_bind_on_a_modifier_key_of_the_combo_is_found() {
+        for (bind, caught, free) in [
+            (json!({"modmask": 64, "key": "SUPER_L"}), "super+e", "ctrl+e"),
+            (json!({"modmask": 64, "keycode": 133}), "super+e", "ctrl+e"),
+            (json!({"modmask": 68, "key": "Control_L"}), "super+ctrl+x", "ctrl+super+x"),
+            (json!({"modmask": 68, "key": "CTRL_L"}), "super+ctrl+x", "ctrl+x"),
+            (json!({"modmask": 0, "key": "ISO_Level3_Shift"}), "altgr+x", "x"),
+        ] {
+            let c = with_bind(bind);
+            assert!(swallowed(&c, caught).is_some(), "{caught} presses {}", c.binds[0].label());
+            assert!(swallowed(&c, free).is_none(), "{free} does not press {}", c.binds[0].label());
+        }
+    }
+
+    #[test]
+    fn a_bind_on_releasing_a_modifier_does_not_hold_back_its_combos() {
+        assert!(swallowed(&with_bind(json!({"modmask": 64, "key": "SUPER_L", "release": true})), "super+e").is_none());
+    }
+
+    #[test]
+    fn a_modifier_named_twice_does_not_hide_a_bind() {
+        let c = with_bind(json!({"modmask": 4, "key": "Q"}));
+        assert!(swallowed(&c, "ctrl+ctrl+q").is_some());
+        assert!(swallowed(&c, "control+ctrl+q").is_some());
+    }
+
+    fn answer(command: &str) -> Value {
+        match command {
+            "binds" => json!([{"modmask": 4, "key": "Q"}]),
+            "getoption input:kb_layout" => json!({"str": "de"}),
+            _ => json!({"str": ""}),
+        }
+    }
+
+    #[test]
+    fn a_config_without_its_binds_or_its_layout_is_an_error() {
+        let complete = Config::read(|command| Ok(answer(command))).unwrap();
+        assert_eq!((complete.binds.len(), for_combo(&parse_combo("ctrl+z").unwrap(), &complete.layout).unwrap().codes["KEY"]), (1, 21));
+        for option in layout::OPTIONS {
+            let asked = format!("getoption {option}");
+            assert!(Config::read(|command| if command == asked { anyhow::bail!("timed out") } else { Ok(answer(command)) }).is_err(), "{option} times out");
+            assert!(Config::read(|command| Ok(if command == asked { json!({"int": 1}) } else { answer(command) })).is_err(), "{option} has no str");
+        }
+        assert!(Config::read(|command| Ok(if command == "binds" { json!({}) } else { answer(command) })).is_err());
     }
 
     #[test]

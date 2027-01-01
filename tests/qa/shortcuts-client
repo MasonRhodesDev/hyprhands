@@ -15,6 +15,7 @@ PRESSES = {
     "de": {"v": ["name-v"], "b": ["position-b"], "z": ["name-z", "position-29"], "y": []},
 }
 MODS = "ctrl+alt+shift+"
+GUARDED = {"SUPER + SUPER_L": ("super+F9", "press-super"), "SUPER + ALT + CTRL_L": ("super+alt+ctrl+F9", "press-ctrl"), "CTRL + Q": ("control+ctrl+q", "name-q")}
 
 
 def request(**req):
@@ -98,6 +99,27 @@ def press_all(layout):
             assert fired == [], fired
 
 
+def guard_all():
+    use_layout("us")
+    for key, (_, name) in GUARDED.items():
+        evaluate(f'hl.bind("{key}", hl.dsp.exec_cmd("echo {name} >> {FIRED}"))')
+    evaluate(f'hl.bind("ALT + ALT_L", hl.dsp.exec_cmd("echo release-alt >> {FIRED}"), {{ release = true }})')
+    wrong = []
+    for combo, name in GUARDED.values():
+        reply = {}
+        fired = fires([], lambda: reply.update(request(op="key", combo=combo)))
+        print(f"{combo} without allow_bind: ok {reply['ok']}, fired {fired}, {reply.get('error')}")
+        if reply["ok"] or fired:
+            wrong.append((combo, fired))
+        fired = fires([name], lambda: call(op="key", combo=combo, allow_bind=True))
+        print(f"{combo} with allow_bind fired {fired}")
+        if name not in fired:
+            wrong.append((combo, fired, name))
+    fired = fires([], lambda: call(op="key", combo="alt+F9"))
+    print(f"alt+F9 fired {fired}, wanted none")
+    assert not wrong and fired == [], (wrong, fired)
+
+
 def type_all():
     open(TYPED, "w").close()
     call(op="launch", argv=["foot", "sh", "-c", f"stty raw -echo; exec cat >> {TYPED}"])
@@ -134,6 +156,8 @@ if sys.argv[1] == "takeover":
     fired = fires(["name-v"], lambda: call(op="key", combo=MODS + "v", allow_bind=True))
     assert fired == ["name-v"], fired
     os.rename("/tmp/waiting", "/tmp/took-over")
+elif sys.argv[1] == "guard":
+    guard_all()
 elif sys.argv[2] == "type":
     use_layout(sys.argv[1])
     type_all()

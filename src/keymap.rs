@@ -117,6 +117,7 @@ pub fn parse_combo(combo: &str) -> Result<Combo> {
             other => other,
         };
         match MODS.iter().find(|(name, _, _)| *name == lower) {
+            Some((name, _, _)) if mods.contains(name) => {}
             Some((name, _, _)) => mods.push(*name),
             None => bail!("unknown modifier {m:?} in {combo:?}"),
         }
@@ -138,6 +139,10 @@ pub fn parse_combo(combo: &str) -> Result<Combo> {
 
 fn keysym(name: &str) -> Keysym {
     xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS)
+}
+
+pub fn modifier_keysym(name: &str) -> Option<Keysym> {
+    MODS.iter().find(|(n, _, _)| *n == name).map(|(_, sym, _)| keysym(sym))
 }
 
 /// The real-modifier bit for a combo modifier name, in xkb's fixed order (Shift, Lock, Control,
@@ -185,6 +190,7 @@ mod tests {
         assert_eq!(parsed("alt+Left"), (vec!["alt"], "Left".into()));
         assert_eq!(parsed("super+enter"), (vec!["super"], "Return".into()));
         assert_eq!(parsed("esc").1, "Escape");
+        assert_eq!(parsed("control+ctrl+q"), (vec!["ctrl"], "q".into()), "a modifier named twice is held once");
         assert_eq!(parsed("F5").1, "F5");
         assert_eq!(parsed("f").1, "f");
         assert_eq!(parsed("A").1, "A", "a bare capital types a capital");

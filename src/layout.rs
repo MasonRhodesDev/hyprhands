@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -28,9 +28,12 @@ struct Key {
 
 impl Layout {
     pub fn load(options: &Map<String, Value>) -> Result<Self> {
-        let [file, rules, model, layout, variant, toggles] = OPTIONS.map(|name| {
-            options.get(name).and_then(|v| v["str"].as_str()).filter(|s| *s != UNSET).unwrap_or_default()
-        });
+        let text = |name: &str| {
+            let value = options.get(name).and_then(|v| v["str"].as_str()).ok_or_else(|| anyhow!("Hyprland did not say what {name} is"))?;
+            anyhow::Ok(if value == UNSET { "" } else { value })
+        };
+        let [file, rules, model, layout, variant, toggles] = OPTIONS.map(text);
+        let (file, rules, model, layout, variant, toggles) = (file?, rules?, model?, layout?, variant?, toggles?);
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let from_names = |rules, model, layout, variant, toggles: &str| {
             xkb::Keymap::new_from_names(&context, rules, model, layout, variant, Some(toggles.to_owned()), xkb::KEYMAP_COMPILE_NO_FLAGS)
@@ -88,13 +91,13 @@ fn beside_the_config(path: &str) -> PathBuf {
 
 #[cfg(test)]
 pub fn named(layout: &str, toggles: &str) -> Layout {
-    let option = |s: &str| serde_json::json!({ "str": s });
-    Layout::load(&Map::from_iter([
-        ("input:kb_file".to_owned(), option(UNSET)),
-        ("input:kb_layout".to_owned(), option(layout)),
-        ("input:kb_options".to_owned(), option(toggles)),
-    ]))
-    .unwrap()
+    let value = |name| match name {
+        "input:kb_file" => UNSET,
+        "input:kb_layout" => layout,
+        "input:kb_options" => toggles,
+        _ => "",
+    };
+    Layout::load(&OPTIONS.iter().map(|name| ((*name).to_owned(), serde_json::json!({ "str": value(name) }))).collect()).unwrap()
 }
 
 #[cfg(test)]

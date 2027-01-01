@@ -70,3 +70,7 @@ do = { vmkit = ["keys", "a"] }
 [[step]]
 id = "the-press-of-the-owner-stopped-it"
 do = { session = "for i in $(seq 200); do [ -e /tmp/took-over ] && break; sleep 0.1; done; cat /tmp/takeover.log; [ -e /tmp/took-over ]" }
+
+[[step]]
+id = "binds-on-modifiers-and-repeated-modifiers-are-refused"
+do = { session = "shortcuts-client guard 2>&1" }
