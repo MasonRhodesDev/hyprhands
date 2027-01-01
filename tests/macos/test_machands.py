@@ -1830,6 +1830,7 @@ class FlickTest(MacTest):
 
     def test_every_guard_stops_a_flick_at_once_and_says_how_far_it_came(self):
         for name, trip, reason in (
+            ("owner mouse", lambda: self.mac.do("owner", "mouseMoved", 300, 300), "refused: the owner"),
             ("owner scroll", lambda: self.mac.do("owner", "scrollWheel"), "refused: the owner"),
             ("owner key", lambda: self.mac.do("owner", "keyDown"), "refused: the owner"),
             ("stop file", lambda: self.mac.set("stopFile", True), "refused: the stop file"),
@@ -1999,8 +2000,13 @@ class OriginTest(MacTest):
                         self.assertIn(text, self.refusal(session, op, **wrong, **args))
 
     def test_a_scroll_without_a_point_leaves_the_pointer_where_it_is(self):
-        self.assertTrue(self.send(self.on(), "scroll", notches=1, origin="window")["ok"])
+        self.assertTrue(self.send(self.on(), "scroll", notches=1, origin="window", address="501")["ok"])
         self.assertEqual([(e["kind"], e["offsets"]) for e in self.mac.posted()], [("scrollWheel", [0, -3])])
+
+    def test_a_scroll_without_a_point_is_refused_too_when_its_window_cannot_be_used(self):
+        for address, text in (("999", "no window 999"), ("504", "minimized"), ("503", "no part of window 503"), (None, "no front window")):
+            with self.subTest(address):
+                self.assertIn(text, self.refusal(self.on(), "scroll", notches=1, origin="window", address=address))
 
     def test_the_owner_reads_that_a_point_is_in_the_window(self):
         session = self.on()

@@ -614,13 +614,13 @@ local function number(v, name)
   return n
 end
 
-local function shown(value)
+local function jsonText(value)
   if type(value) == "number" then return string.format("%.14g", value) end
   return string.sub(json.encode({ value }), 2, -2)
 end
 
 local function wrong(req, name, wanted)
-  error(string.format('"%s" is %s, not %s', name, shown(req[name]), wanted))
+  error(string.format('"%s" is %s, not %s', name, jsonText(req[name]), wanted))
 end
 
 local function whole(req, name, low, high)
@@ -632,7 +632,7 @@ end
 local function wholePixels(req)
   local v = req.pixels
   if type(v) ~= "number" or not (v >= -100000 and v <= 100000) then wrong(req, "pixels", "a number from -100000 to 100000") end
-  return math.tointeger(v) or error('"pixels" is ' .. shown(v) .. ", and the Mac scrolls whole px only")
+  return math.tointeger(v) or error('"pixels" is ' .. jsonText(v) .. ", and the Mac scrolls whole px only")
 end
 
 local function placeOf(s, address)
@@ -667,15 +667,14 @@ local function frontAddress()
 end
 
 local function pointOnScreen(s, req, optional)
-  local inWindow = isInWindow(req)
+  local place = isInWindow(req) and placeOf(s, req.address == nil and frontAddress() or req.address)
   if optional and req.x == nil and req.y == nil then return nil end
   local x, y = number(req.x, "x"), number(req.y, "y")
-  if not inWindow then return x, y end
-  local place = placeOf(s, req.address == nil and frontAddress() or req.address)
+  if not place then return x, y end
   local left, top, width, height = table.unpack(place.visible)
   local onX, onY = place.frame[1] + x, place.frame[2] + y
   if not (onX >= left and onX < left + width and onY >= top and onY < top + height) then
-    error(string.format("%s, %s is outside the visible part of the %sx%s window", shown(x), shown(y), shown(place.frame[3]), shown(place.frame[4])))
+    error(string.format("%s, %s is outside the visible part of the %sx%s window", jsonText(x), jsonText(y), jsonText(place.frame[3]), jsonText(place.frame[4])))
   end
   return onX, onY
 end
@@ -1149,7 +1148,7 @@ local function regionOf(s, req)
   end
   local x, y, w, h = table.unpack(region, 1, 4)
   if not (x and y and w and h and x >= 0 and y >= 0 and w > 0 and h > 0 and x + w <= screen.w and y + h <= screen.h) then
-    wrong(req, "region", string.format("the [x, y, width, height] of a part of the %sx%s screen", shown(screen.w), shown(screen.h)))
+    wrong(req, "region", string.format("the [x, y, width, height] of a part of the %sx%s screen", jsonText(screen.w), jsonText(screen.h)))
   end
   return region
 end
