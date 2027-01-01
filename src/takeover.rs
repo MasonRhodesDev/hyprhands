@@ -5,7 +5,7 @@
 //! `try_resume` takes a fresh baseline and hands the seat back. Without one, the latch lasts
 //! until the next session's `baseline`. Observations while hyprhands' own input runs, and for `SETTLE` after it, are its
 //! own echo (the pointer it moved, the focus it changed) and never count, except that a hand on the
-//! mouse counts at any time while a button is held or a move glides to its target. The cursor seen during
+//! mouse counts at any time while a button is held, a move glides to its target or a flick scrolls. The cursor seen during
 //! the echo becomes where hyprhands left it: the owner's config may warp it after a focus change
 //! (`cursor:no_warps = false` sends it to the focused window's centre), and that warp lands after
 //! the dispatch has already answered.
@@ -102,7 +102,7 @@ impl Takeover {
         self.pushed = (self.pushed.0 + to.0 - from.0, self.pushed.1 + to.1 - from.1);
         let drift = self.pushed.0.hypot(self.pushed.1);
         if drift > self.tolerance {
-            self.latch(format!("owner took over: mouse moved {drift:.0}px while hyprhands moved it or held a button"), now);
+            self.latch(format!("owner took over: mouse moved {drift:.0}px while hyprhands moved it, scrolled or held a button"), now);
         }
     }
 
@@ -315,7 +315,7 @@ mod tests {
         }
         assert!(t.reason().is_none());
         t.hand_moved((1140.0, 500.0), (1140.0, 501.0), now);
-        assert_eq!(t.reason(), Some("owner took over: mouse moved 65px while hyprhands moved it or held a button"));
+        assert_eq!(t.reason(), Some("owner took over: mouse moved 65px while hyprhands moved it, scrolled or held a button"));
     }
 
     #[test]

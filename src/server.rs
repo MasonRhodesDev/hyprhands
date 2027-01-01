@@ -19,6 +19,7 @@ use crate::overlay::{self, Overlay};
 use crate::pointer::{Button, CLICK_SETTLE, Pointer, VirtualPointer, Wire};
 use crate::theme::Theme;
 use crate::screentext;
+use crate::scroll::Scroll;
 use crate::takeover::{Outcome, Takeover};
 use crate::wl::Wl;
 use anyhow::{Result, anyhow, bail};
@@ -551,10 +552,14 @@ impl Server {
             }
             "drag" => self.drag(&Drag::parse(req)?)?,
             "scroll" => {
+                let scroll = Scroll::parse(req)?;
                 if let (Some(x), Some(y)) = (req["x"].as_f64(), req["y"].as_f64()) {
                     self.move_to(x, y)?;
                 }
-                self.wl.scroll(req["notches"].as_i64().unwrap_or(0) as i32)?;
+                match scroll {
+                    Scroll::Once { axis, distance } => self.pointer.scroll(axis, distance)?,
+                    Scroll::Flick(flick) => flick.run(&self.pointer, &mut self.stage()?)?,
+                }
             }
             "key" => {
                 let combo = keymap::parse_combo(req["combo"].as_str().unwrap_or_default())?;
@@ -764,10 +769,7 @@ fn describe(op: &str, req: &Value) -> String {
         "up" => format!("release at {}, {}{button}", num("x"), num("y")),
         "drag" => format!("drag {}, {} to {}, {}{button}", px(&req["from"][0]), px(&req["from"][1]), px(&req["to"][0]), px(&req["to"][1])),
         "move" => format!("move to {}, {}", num("x"), num("y")),
-        "scroll" => {
-            let n = req["notches"].as_i64().unwrap_or(0);
-            format!("scroll {} {}", if n < 0 { "up" } else { "down" }, n.abs())
-        }
+        "scroll" => Scroll::parse(req).map_or_else(|_| "scroll".into(), |scroll| scroll.caption()),
         "key" => format!("key {}", req["combo"].as_str().unwrap_or_default()),
         "type" => {
             let text: String = crate::redact::redact(req["text"].as_str().unwrap_or_default()).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
@@ -871,6 +873,13 @@ mod tests {
         assert_eq!(describe("launch", &json!({"argv": ["chromium", "--x"]})), "launch chromium");
         assert_eq!(describe("type", &json!({"text": "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z5A"})), "type \u{201c}[redacted]\u{201d}");
         assert_eq!(describe("action", &json!({"ref": ":1.2/a", "name": "press"})), "press an element");
+    }
+
+    #[test]
+    fn a_scroll_caption_says_what_was_asked_or_only_scroll() {
+        assert_eq!(describe("scroll", &json!({"notches": 0})), "scroll down 0");
+        assert_eq!(describe("scroll", &json!({"pixels": -1200, "axis": "horizontal", "flick": true})), "flick left 1200 px");
+        assert_eq!(describe("scroll", &json!({"pixels": 40, "notches": 1})), "scroll");
     }
 
     #[test]

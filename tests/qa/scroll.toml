@@ -1,0 +1,72 @@
+name     = "hyprhands-scroll"
+profile  = "plain-hyprland"
+snapshot = "session-ready"
+
+[[setup]]
+push = { src = "../../target/release/hyprhands", dst = "/usr/local/bin/hyprhands", mode = "0755" }
+
+[[setup]]
+push = { src = "received-scrolls", dst = "/usr/local/bin/received-scrolls", mode = "0755" }
+
+[[setup]]
+session = "timeout 30 foot true"
+
+[hyprhands]
+argv = ["hyprhands", "serve", "--monitor", "Virtual-1"]
+
+[[step]]
+id = "app-that-logs-its-events"
+do = { hyprhands = { op = "launch", argv = ["sh", "-c", "WAYLAND_DEBUG=1 exec foot sh -c 'sleep 600' 2>>/tmp/events.log"] } }
+settle_ms = 1200
+
+[[step]]
+id = "over-the-app"
+do = { hyprhands = { op = "move", x = 600, y = 400 } }
+settle_ms = 500
+
+[[step]]
+id = "forget-the-start"
+do = { session = ": > /tmp/events.log" }
+
+[[step]]
+id = "plain-scroll-down"
+do = { hyprhands = { op = "scroll", notches = 3 } }
+settle_ms = 100
+
+[[step]]
+id = "plain-scroll-up"
+do = { hyprhands = { op = "scroll", notches = -2 } }
+settle_ms = 100
+
+[[step]]
+id = "horizontal-notches"
+do = { hyprhands = { op = "scroll", axis = "horizontal", notches = 2 } }
+settle_ms = 100
+
+[[step]]
+id = "pixels"
+do = { hyprhands = { op = "scroll", pixels = 4.5 } }
+settle_ms = 100
+
+[[step]]
+id = "horizontal-pixels"
+do = { hyprhands = { op = "scroll", axis = "horizontal", pixels = -7 } }
+settle_ms = 100
+
+[[step]]
+id = "plain-scroll-after-pixels-on-both-axes"
+do = { hyprhands = { op = "scroll", notches = 1 } }
+settle_ms = 100
+
+[[step]]
+id = "the-app-received-each-of-them"
+do = { session = "received-scrolls 'axis(0, 15.00000000)' 'axis_source(0)' 'axis_value120(0, 360)' 'axis(0, -15.00000000)' 'axis_source(0)' 'axis_value120(0, -240)' 'axis(1, 15.00000000)' 'axis_source(0)' 'axis_value120(1, 240)' 'axis(0, 4.50000000)' 'axis_source(2)' 'axis(1, -7.00000000)' 'axis_source(2)' 'axis(0, 15.00000000)' 'axis_source(0)' 'axis_value120(0, 120)'" }
+
+[[step]]
+id = "flick"
+do = { hyprhands = { op = "scroll", pixels = 1200, flick = true, duration = 500 } }
+settle_ms = 300
+
+[[step]]
+id = "flick-slows-down-and-adds-up"
+do = { session = '''sed -n 's/.*wl_pointer#[0-9]*\.axis([0-9]*, 0, \([0-9.]*\))$/\1/p' /tmp/events.log | awk 'NR == 1 { first = $1 } { sum += $1; last = $1 } END { print NR " events, first " first ", last " last ", sum " sum; exit !(NR == 50 && first > 50 * last && sum == 1200) }' ''' }

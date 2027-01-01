@@ -8,16 +8,17 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use wayland_client::Connection;
+use wayland_client::{Connection, Proxy};
 use wayland_client::backend::protocol::Message;
 use wayland_client::backend::{Backend, ObjectData, ObjectId, WaylandError};
 use wayland_client::protocol::wl_display;
-use wayland_client::protocol::wl_pointer::ButtonState;
+use wayland_client::protocol::wl_pointer::{self, AxisSource, ButtonState};
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
+const SCROLL_UNITS_PER_NOTCH: f64 = 15.0;
 pub const CLICK_SETTLE: Duration = Duration::from_millis(20);
 const CLICK_HOLD: Duration = Duration::from_millis(20);
 const SETTLE_LIMIT: Duration = Duration::from_secs(2);
@@ -56,8 +57,39 @@ impl Button {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Axis {
+    Vertical,
+    Horizontal,
+}
+
+impl Axis {
+    pub fn parse(req: &Value) -> Result<Self> {
+        match &req["axis"] {
+            Value::Null => Ok(Self::Vertical),
+            name if name == "vertical" => Ok(Self::Vertical),
+            name if name == "horizontal" => Ok(Self::Horizontal),
+            other => bail!("\"axis\" is {other}, not \"vertical\" or \"horizontal\""),
+        }
+    }
+
+    fn code(self) -> wl_pointer::Axis {
+        match self {
+            Self::Vertical => wl_pointer::Axis::VerticalScroll,
+            Self::Horizontal => wl_pointer::Axis::HorizontalScroll,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Distance {
+    Notches(i32),
+    Pixels(f64),
+}
+
 pub trait Wire: Send + Sync {
     fn send(&self, button: Button, state: ButtonState) -> Result<()>;
+    fn scroll(&self, axis: Axis, distance: Distance) -> Result<()>;
     fn settle(&self) -> Result<()>;
 }
 
@@ -143,6 +175,20 @@ impl<W: Wire> Pointer<W> {
         self.release(button)
     }
 
+    pub fn scroll(&self, axis: Axis, distance: Distance) -> Result<()> {
+        if matches!(distance, Distance::Notches(0) | Distance::Pixels(0.0)) {
+            return Ok(());
+        }
+        {
+            let grip = self.grip();
+            if matches!(*grip, Grip::Closed) {
+                bail!("the session is ending");
+            }
+            self.wire.scroll(axis, distance)?;
+        }
+        self.wire.settle()
+    }
+
     pub fn release_all(&self) {
         self.empty(&mut self.grip());
     }
@@ -182,6 +228,28 @@ impl Wire for VirtualPointer {
         self.proxy.button(self.epoch.elapsed().as_millis() as u32, button.code(), state);
         self.proxy.frame();
         self.conn.flush().context("sending a mouse button")
+    }
+
+    fn scroll(&self, axis: Axis, distance: Distance) -> Result<()> {
+        let time = self.epoch.elapsed().as_millis() as u32;
+        let source = match distance {
+            Distance::Notches(notches) => {
+                let length = f64::from(notches) * SCROLL_UNITS_PER_NOTCH;
+                if self.proxy.version() >= 2 {
+                    self.proxy.axis_discrete(time, axis.code(), length, notches);
+                } else {
+                    self.proxy.axis(time, axis.code(), length);
+                }
+                AxisSource::Wheel
+            }
+            Distance::Pixels(pixels) => {
+                self.proxy.axis(time, axis.code(), pixels);
+                AxisSource::Continuous
+            }
+        };
+        self.proxy.axis_source(source);
+        self.proxy.frame();
+        self.conn.flush().context("sending a scroll")
     }
 
     fn settle(&self) -> Result<()> {
@@ -238,6 +306,7 @@ pub mod fake {
         Moved(f64, f64),
         Down(Button),
         Up(Button),
+        Scrolled(Axis, Distance),
     }
 
     #[derive(Clone, Default)]
@@ -268,6 +337,11 @@ pub mod fake {
     impl Wire for FakeWire {
         fn send(&self, button: Button, state: ButtonState) -> Result<()> {
             self.record(if state == ButtonState::Pressed { Event::Down(button) } else { Event::Up(button) });
+            Ok(())
+        }
+
+        fn scroll(&self, axis: Axis, distance: Distance) -> Result<()> {
+            self.record(Event::Scrolled(axis, distance));
             Ok(())
         }
 
@@ -359,6 +433,29 @@ mod tests {
         assert!(p.click(Button::Right).is_err());
         p.close();
         assert_eq!(wire.events().len(), 2);
+    }
+
+    #[test]
+    fn a_scroll_reaches_the_compositor_and_leaves_a_held_button_down() {
+        let (p, wire) = pointer();
+        p.press(Button::Left).unwrap();
+        p.scroll(Axis::Horizontal, Distance::Pixels(0.5)).unwrap();
+        assert_eq!(wire.events(), [Down(Button::Left), Scrolled(Axis::Horizontal, Distance::Pixels(0.5))]);
+        assert_eq!(wire.processed(), 2);
+        assert!(p.is_holding());
+    }
+
+    #[test]
+    fn a_scroll_after_close_is_an_error_that_sends_nothing() {
+        let (p, wire) = pointer();
+        p.close();
+        assert!(p.scroll(Axis::Vertical, Distance::Notches(3)).is_err());
+        assert_eq!(wire.events(), []);
+    }
+
+    #[test]
+    fn a_scroll_the_compositor_never_confirms_is_reported() {
+        assert!(Pointer::new(FakeWire::frozen()).scroll(Axis::Vertical, Distance::Notches(3)).is_err());
     }
 
     #[test]

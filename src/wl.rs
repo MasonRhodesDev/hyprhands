@@ -15,14 +15,12 @@ use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::Instant;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_buffer, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool};
+use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1};
 use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1};
 
-/// Continuous-axis length of one wheel notch (hypruse's value).
-const SCROLL_UNITS_PER_NOTCH: f64 = 15.0;
 const XKB_V1: u32 = 1;
 
 struct Output {
@@ -116,7 +114,6 @@ pub struct Wl {
     screencopy: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
     pointer: zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
     keyboard: zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
-    pointer_version: u32,
     keymap_loaded: Option<String>,
     buf: Option<Shm>,
     epoch: Instant,
@@ -147,7 +144,6 @@ impl Wl {
             }
         }
 
-        let pointer_version = vpm.version();
         let pointer = vpm.create_virtual_pointer(Some(&seat), &qh, ());
         let keyboard = vkm.create_virtual_keyboard(&seat, &qh, ());
         queue.roundtrip(&mut state).context("Wayland roundtrip")?; // output names arrive here
@@ -161,7 +157,6 @@ impl Wl {
             screencopy,
             pointer,
             keyboard,
-            pointer_version,
             keymap_loaded: None,
             buf: None,
             epoch: Instant::now(),
@@ -252,23 +247,6 @@ impl Wl {
 
     pub fn virtual_pointer(&self) -> VirtualPointer {
         VirtualPointer::new(self.pointer.clone(), self.conn.clone(), self.epoch)
-    }
-
-    /// Wheel notches under the cursor; positive scrolls down.
-    pub fn scroll(&mut self, notches: i32) -> Result<()> {
-        if notches == 0 {
-            return Ok(());
-        }
-        let t = self.now_ms();
-        let value = f64::from(notches) * SCROLL_UNITS_PER_NOTCH;
-        self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
-        if self.pointer_version >= 2 {
-            self.pointer.axis_discrete(t, wl_pointer::Axis::VerticalScroll, value, notches);
-        } else {
-            self.pointer.axis(t, wl_pointer::Axis::VerticalScroll, value);
-        }
-        self.pointer.frame();
-        self.roundtrip()
     }
 
     // ----- keyboard -----------------------------------------------------------------------

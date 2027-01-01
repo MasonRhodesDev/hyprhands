@@ -114,6 +114,7 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | `find_window` | a window's address by `class` |
 | `move`, `click`, `scroll` | `x`, `y` in the monitor's logical px; `button`, `notches` |
 | `move` with `steps` or `duration` | travel from the cursor to `x`, `y` in a straight line instead of one jump, with the limits and defaults of `drag`; it stops with an error if you take over on the way |
+| `scroll` with `axis`, `pixels` or `flick` | `axis` is `vertical` (default) or `horizontal`; `pixels` is a finer amount than `notches`, from -100000 to 100000, where 15 are one notch and a positive number goes down or right; `flick: true` spreads the `pixels` over a `duration` of 0 to 10000 ms (default 1000), starts at about five times the average speed and decays, and stops with an error if you take over on the way |
 | `down`, `up` | press a mouse `button` (`left` by default, `right`, `middle`) and keep it down, then let it go; with `x` and `y` the pointer moves there first |
 | `drag` | press a `button` at `from`, move to `to` and let go, both `[x, y]` in the same px; `steps` from 1 to 1000 (default 20) spread over a `duration` of 0 to 10000 ms (default 400) |
 | `key` | a `combo` like `ctrl+shift+t`; `allow_bind` to trigger one of your binds |
@@ -183,7 +184,8 @@ request matches. `launch` and `spawn` take an `app` name with an optional `url` 
 of an `argv`. They and `bring` reply once the window is in front, or with an error after 20 seconds.
 `tree` replies with a list of `nodes` instead of XML.
 `screenshot` replies with JPEG or PNG and ignores `region`. There is no `config`, `action`, `down`, `up` or `drag`,
-and `move` ignores `steps` and `duration` and always jumps.
+and `move` ignores `steps` and `duration` and always jumps. `scroll` takes only `notches` and always
+scrolls vertically: it ignores `axis`, `pixels`, `flick` and `duration`.
 
 Coordinates are logical points of the driven screen. The tree comes back as a flat list of AX
 nodes with ids that `press` (AXPress) and the `ax_*` requests act on, valid for the last two trees.

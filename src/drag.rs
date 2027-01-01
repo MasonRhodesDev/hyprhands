@@ -7,7 +7,7 @@ use std::time::Duration;
 const DEFAULT_STEPS: u64 = 20;
 const STEPS: RangeInclusive<u64> = 1..=1000;
 const DEFAULT_DURATION_MS: u64 = 400;
-const DURATION_MS: RangeInclusive<u64> = 0..=10_000;
+pub const DURATION_MS: RangeInclusive<u64> = 0..=10_000;
 const LONGEST_SLEEP: Duration = Duration::from_millis(10);
 
 pub type Point = (f64, f64);
@@ -97,7 +97,7 @@ fn settle(stage: &mut impl Stage) -> Result<()> {
     wait_until(stage, due)
 }
 
-fn wait_until(stage: &mut impl Stage, due: Duration) -> Result<()> {
+pub fn wait_until(stage: &mut impl Stage, due: Duration) -> Result<()> {
     loop {
         stage.check()?;
         let left = due.saturating_sub(stage.elapsed());
@@ -117,7 +117,7 @@ fn point(req: &Value, name: &str) -> Result<Point> {
     .ok_or_else(|| anyhow!("{name:?} is {value}, not [x, y]"))
 }
 
-fn whole(req: &Value, name: &str, default: u64, allowed: RangeInclusive<u64>) -> Result<u64> {
+pub fn whole(req: &Value, name: &str, default: u64, allowed: RangeInclusive<u64>) -> Result<u64> {
     let value = &req[name];
     if value.is_null() {
         return Ok(default);
