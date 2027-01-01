@@ -20,7 +20,7 @@ person at the desk what it is doing.</sub>
 | **See** | Capture the screen, a region or one window, sent as raw QOI or PNG bytes, never base64. |
 | **Read** | Walk an app's accessibility tree and return it as XML, plus the visible text as lines, so an agent can often skip OCR. |
 | **Act** | Move, click, drag, hold a mouse button, scroll, press key combos and type any Unicode text, independent of your keyboard layout. |
-| **Manage apps** | Launch an app and wait for its window, focus or bring a window, find one by class. |
+| **Manage apps** | Launch an app, at a size and place of your choice, and wait for its window. Focus, bring or close a window, or find one by class. |
 | **Work anywhere** | One process per session speaking a small framed protocol on stdio, so `ssh desk hyprhands serve` works the same as running it locally. |
 
 ## You stay in charge
@@ -120,8 +120,10 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | any of these with `origin: "window"` | every point counts from the top left of a window's frame, still in logical px: the window with the `address`, or the agent's window without one; a point outside the visible part of the window is refused, and so is an `address` without `origin: "window"` |
 | `key` | a `combo` like `ctrl+shift+t`; `allow_bind` to trigger one of your binds |
 | `type` | any Unicode `text` |
-| `launch`, `spawn` | an `argv`; `launch` waits for its window |
+| `launch`, `spawn` | an `argv`; `launch` waits for its window and replies with its `address` and `pid` (`null` if the window is already gone) |
+| `launch` with `floating`, `size` or `position` | `floating: true` opens the window floating; `size` is `[width, height]`, each from 1 to 65535, and `position` is `[x, y]` of its top left, both in the monitor's logical px, and either one makes the window float; the reply also has the `frame` `[x, y, width, height]` that the window got |
 | `focus`, `bring` | a window by `address`; `bring` moves it to the driven monitor |
+| `close` | asks the window with the `address` to close and waits up to 3 seconds; replies with `closed`, and with a `note` if the window is still open; `force: true` kills its process instead |
 | `action` | an AT-SPI action by `name` (`click`, `press`, ...) on the node whose `ref` the tree gave; replies `accepted` |
 
 Every input request takes an optional `caption`, shown on screen while it runs.
@@ -136,6 +138,20 @@ region[0]`, `py / scale + region[1]`. If the whole window is on the monitor, `px
 scale` with `origin: "window"` is the same point. While a window is animated, the frame is already
 the one it will have at the end, so wait for the animation before you capture a window that was just
 opened or moved.
+
+An app can refuse the `size` that `launch` asks for. Hyprland then resizes the window around its center
+just after it opens, so the top left moves away from the `position` too. `launch` therefore replies once
+the `frame` has stayed the same for 0.4 seconds, or after about 2 seconds if it keeps changing. An app
+that answers later than that can still change it, and `state` has the current `frame` of the agent's
+window.
+
+`close` is refused unless the `address` is exactly that of an open window. Hyprland gives the address
+of a closed window to a later one, so forget an address once its window is gone. Without `force` the app
+decides, so it can still ask to save and stay open. `force` sends SIGKILL to the process behind the
+window, so unsaved work is lost. It is refused if that process has another window, because the other
+window would close too, and if Hyprland knows no process for the window, which can happen with X11 apps.
+An X11 app without support for `WM_DELETE_WINDOW` cannot be asked. Hyprland disconnects it even without
+`force`, and that closes all its windows.
 
 A held button is let go when the session pauses or stops, when the connection drops, and on SIGTERM,
 SIGINT and SIGHUP. Moving the mouse past the tolerance during a hold pauses the session, however fast
@@ -197,9 +213,11 @@ machands stop | resume            refuse all input until resume
 `serve` uses the same framing and most of the same request names as `hyprhands serve`, but not every
 request matches. `launch` and `spawn` take an `app` name with an optional `url` and `args` instead
 of an `argv`. They and `bring` reply once the window is in front, or with an error after 20 seconds.
+`launch` and `spawn` ignore `floating`, `size` and `position`. Their reply has no `pid` or `frame` next to
+the `address`, because both are inside its `window`.
 `tree` replies with a list of `nodes` instead of XML.
 `screenshot` replies with JPEG or PNG and ignores `region` and `address`. `origin` is ignored too, so
-every point counts from the top left of the screen. There is no `config`, `action`, `down`, `up` or `drag`,
+every point counts from the top left of the screen. There is no `config`, `action`, `close`, `down`, `up` or `drag`,
 and `move` ignores `steps` and `duration` and always jumps. `scroll` takes `notches` or
 `lines`, with an optional `x` and `y`. It always scrolls vertically, so it ignores `axis`, `pixels`,
 `flick` and `duration`.

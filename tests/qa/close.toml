@@ -1,0 +1,33 @@
+name     = "hyprhands-close"
+profile  = "plain-hyprland"
+snapshot = "session-ready"
+
+[[setup]]
+push = { src = "../../target/release/hyprhands", dst = "/usr/local/bin/hyprhands", mode = "0755" }
+
+[[setup]]
+push = { src = "close-client", dst = "/usr/local/bin/close-client", mode = "0755" }
+
+[[setup]]
+session = "timeout 30 foot true"
+
+[[step]]
+id = "the-restored-guest-settles"
+do = { wait_ms = 15000 }
+
+[[step]]
+id = "at-the-origin"
+do = { session = "close-client 0 0 2>&1" }
+
+[[step]]
+id = "close-what-is-left"
+do = { session = "pkill foot; sleep 1" }
+
+[[step]]
+id = "move-and-scale-the-monitor"
+do = { hyprctl = ["eval", "hl.monitor({ output = \"Virtual-1\", mode = \"1280x800@60\", position = \"1920x360\", scale = 1.25 })"] }
+settle_ms = 1500
+
+[[step]]
+id = "away-from-the-origin"
+do = { session = "close-client 1920 360 2>&1" }

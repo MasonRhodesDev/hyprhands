@@ -1,6 +1,7 @@
 //! Hyprland's IPC, spoken directly: the request socket (`.socket.sock`) and the event stream
 //! (`.socket2.sock`). No `hyprctl` process per call, so polling the cursor every 100 ms is cheap.
 
+use crate::launch::Floating;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -8,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where one Hyprland instance's sockets live, and which dispatcher language it speaks: with a
 /// Lua config (0.55+), `dispatch` evaluates `hl.dispatch(<args>)`, so the legacy
@@ -98,12 +99,16 @@ impl Instance {
     }
 
     /// Run a shell command whose windows open on `workspace` without taking focus there.
-    pub fn exec_on_workspace(&self, cmd: &str, workspace: i64) -> Result<()> {
-        self.dispatch(&if self.lua {
-            format!("hl.dsp.exec_cmd({}, {{ workspace = {} }})", lua_str(cmd), lua_str(&format!("{workspace} silent")))
-        } else {
-            format!("exec [workspace {workspace} silent] {cmd}")
-        })
+    pub fn exec_on_workspace(&self, cmd: &str, workspace: i64, floating: Option<&Floating>) -> Result<()> {
+        self.dispatch(&exec_args(self.lua, cmd, workspace, floating))
+    }
+
+    pub fn close_window(&self, address: &str) -> Result<()> {
+        self.dispatch(&window_args(self.lua, "close", address))
+    }
+
+    pub fn kill_window(&self, address: &str) -> Result<()> {
+        self.dispatch(&window_args(self.lua, "kill", address))
     }
 
     /// A dispatcher, the way `hyprctl dispatch <args>` runs one, in this instance's dialect.
@@ -164,6 +169,42 @@ impl EventHub {
         let (tx, rx) = channel();
         self.listeners.lock().unwrap().push(tx);
         rx
+    }
+}
+
+pub fn wait_for<T>(events: &Receiver<(String, String)>, limit: Duration, wanted: impl Fn(&str, &str) -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let (name, data) = events.recv_timeout(deadline.checked_duration_since(Instant::now())?).ok()?;
+        if let Some(found) = wanted(&name, &data) {
+            return Some(found);
+        }
+    }
+}
+
+fn exec_args(lua: bool, cmd: &str, workspace: i64, floating: Option<&Floating>) -> String {
+    let size = floating.and_then(|f| f.size);
+    let position = floating.and_then(|f| f.position);
+    if lua {
+        let mut rules = vec![format!("workspace = {}", lua_str(&format!("{workspace} silent")))];
+        rules.extend(floating.map(|_| "float = true".to_owned()));
+        rules.extend(size.map(|(width, height)| format!("size = {{ {width}, {height} }}")));
+        rules.extend(position.map(|(x, y)| format!("move = {{ {x}, {y} }}")));
+        format!("hl.dsp.exec_cmd({}, {{ {} }})", lua_str(cmd), rules.join(", "))
+    } else {
+        let mut rules = vec![format!("workspace {workspace} silent")];
+        rules.extend(floating.map(|_| "float".to_owned()));
+        rules.extend(size.map(|(width, height)| format!("size {width} {height}")));
+        rules.extend(position.map(|(x, y)| format!("move {x} {y}")));
+        format!("exec [{}] {cmd}", rules.join(";"))
+    }
+}
+
+fn window_args(lua: bool, verb: &str, address: &str) -> String {
+    if lua {
+        format!("hl.dsp.window.{verb}({{ window = {} }})", lua_str(&format!("address:{address}")))
+    } else {
+        format!("{verb}window address:{address}")
     }
 }
 
@@ -258,6 +299,62 @@ mod tests {
     fn lua_strings_escape_quotes_backslashes_and_controls() {
         assert_eq!(lua_str(r#"it's "q" \ ok"#), r#""it's \"q\" \\ ok""#);
         assert_eq!(lua_str("a\nb\tc Wörld ✓"), "\"a\\nb\\009c Wörld ✓\"");
+    }
+
+    const LUA: bool = true;
+    const HYPRLANG: bool = false;
+
+    #[test]
+    fn a_launch_without_a_size_or_a_place_only_names_its_workspace() {
+        assert_eq!(exec_args(LUA, "foot -a 'a \"b\"'", 3, None), r#"hl.dsp.exec_cmd("foot -a 'a \"b\"'", { workspace = "3 silent" })"#);
+        assert_eq!(exec_args(HYPRLANG, "foot -a 'a \"b\"'", 3, None), r#"exec [workspace 3 silent] foot -a 'a "b"'"#);
+    }
+
+    #[test]
+    fn a_launch_floats_its_window_and_sets_only_what_was_asked() {
+        for (size, position, lua, hyprlang) in [
+            (None, None, "float = true", "float"),
+            (Some((800, 600)), None, "float = true, size = { 800, 600 }", "float;size 800 600"),
+            (None, Some((10, 20)), "float = true, move = { 10, 20 }", "float;move 10 20"),
+            (Some((800, 600)), Some((0, 0)), "float = true, size = { 800, 600 }, move = { 0, 0 }", "float;size 800 600;move 0 0"),
+        ] {
+            let floating = Floating { size, position };
+            assert_eq!(exec_args(LUA, "foot", 1, Some(&floating)), format!(r#"hl.dsp.exec_cmd("foot", {{ workspace = "1 silent", {lua} }})"#));
+            assert_eq!(exec_args(HYPRLANG, "foot", 1, Some(&floating)), format!("exec [workspace 1 silent;{hyprlang}] foot"));
+        }
+    }
+
+    #[test]
+    fn closing_and_killing_always_name_their_window() {
+        assert_eq!(window_args(LUA, "close", "0xa"), r#"hl.dsp.window.close({ window = "address:0xa" })"#);
+        assert_eq!(window_args(LUA, "kill", "0xa"), r#"hl.dsp.window.kill({ window = "address:0xa" })"#);
+        assert_eq!(window_args(HYPRLANG, "close", "0xa"), "closewindow address:0xa");
+        assert_eq!(window_args(HYPRLANG, "kill", "0xa"), "killwindow address:0xa");
+    }
+
+    fn sent(events: &[(&str, &str)]) -> (Sender<(String, String)>, Receiver<(String, String)>) {
+        let (tx, rx) = channel();
+        for (name, data) in events {
+            tx.send(((*name).to_owned(), (*data).to_owned())).unwrap();
+        }
+        (tx, rx)
+    }
+
+    #[test]
+    fn a_wait_ends_at_the_first_event_it_wants() {
+        let (_open, events) = sent(&[("closewindow", "b"), ("openwindow", "a,1,foot,foot"), ("closewindow", "a"), ("closewindow", "c")]);
+        let closed = |address: &'static str| move |name: &str, data: &str| (name == "closewindow" && data == address).then(|| data.to_owned());
+        assert_eq!(wait_for(&events, Duration::from_secs(10), closed("a")), Some("a".to_owned()));
+        assert_eq!(wait_for(&events, Duration::from_secs(10), closed("c")), Some("c".to_owned()));
+    }
+
+    #[test]
+    fn a_wait_gives_up_at_its_limit_or_when_the_events_end() {
+        let never = |_: &str, _: &str| None::<()>;
+        let (open, events) = sent(&[("closewindow", "b")]);
+        assert_eq!(wait_for(&events, Duration::from_millis(20), never), None);
+        drop(open);
+        assert_eq!(wait_for(&events, Duration::from_secs(3600), never), None);
     }
 
     #[test]
