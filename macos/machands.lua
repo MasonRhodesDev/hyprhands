@@ -556,15 +556,16 @@ local function walkTree(s, root, done)
   done(nodes, found, base, capped, now() - started)
 end
 
-local function captureTo(s, path, format, logical)
-  local img = s.screen:snapshot()
+local function captureTo(s, path, format, logical, area)
+  local part = area and { x = area[1], y = area[2], w = area[3], h = area[4] }
+  local img = s.screen:snapshot(part)
   if not img then error("the screen could not be captured (Screen Recording off, or the display asleep)") end
-  local f = s.screen:fullFrame()
+  local f = part or s.screen:fullFrame()
   local scale = logical and 1 or ((s.screen:currentMode() or {}).scale or 1)
   local w, h = math.floor(f.w * scale + 0.5), math.floor(f.h * scale + 0.5)
   if logical then img = img:bitmapRepresentation({ w = w, h = h }) end
   if not img:saveToFile(path, true, format) then error("could not write " .. path) end
-  return w, h
+  return w, h, scale
 end
 
 local function stillDriven(job)
@@ -1138,21 +1139,49 @@ function ops.state(req)
   }
 end
 
+local EXTENSIONS = { jpeg = "jpg", png = "png" }
+
+local function regionOf(s, req)
+  local screen, region = s.screen:fullFrame(), {}
+  for i = 1, 4 do
+    local v = type(req.region) == "table" and #req.region == 4 and req.region[i]
+    region[i] = type(v) == "number" and v > -math.huge and v < math.huge and math.floor(v + 0.5) or nil
+  end
+  local x, y, w, h = table.unpack(region, 1, 4)
+  if not (x and y and w and h and x >= 0 and y >= 0 and w > 0 and h > 0 and x + w <= screen.w and y + h <= screen.h) then
+    wrong(req, "region", string.format("the [x, y, width, height] of a part of the %sx%s screen", shown(screen.w), shown(screen.h)))
+  end
+  return region
+end
+
+local function captured(s, req)
+  if req.address ~= nil and req.region ~= nil then error('a screenshot takes an "address" or a "region", not both') end
+  if req.region ~= nil then return { region = regionOf(s, req) } end
+  if req.address == nil then return {} end
+  local place = placeOf(s, req.address)
+  return { address = place.address, frame = place.frame, region = place.visible }
+end
+
 function ops.screenshot(req)
   local s = session(req)
-  local format = req.format == "jpeg" and "jpeg" or "png"
-  local path = req.path or (STATE_DIR .. "/" .. newId("shot") .. "." .. (format == "jpeg" and "jpg" or "png"))
+  local format = req.format == nil and "png" or req.format
+  if not EXTENSIONS[format] then wrong(req, "format", '"jpeg" or "png"') end
+  local capture = captured(s, req)
+  local path = req.path or (STATE_DIR .. "/" .. newId("shot") .. "." .. EXTENSIONS[format])
   local job = newId("j")
   jobs[job] = { started = now() }
   local shown = overlay
   if shown then shown.canvas:hide() end
   jobs[job].timer = hs.timer.doAfter(shown and CAPTURE_SETTLE or 0, function()
-    local ok, w, h = pcall(captureTo, s, path, format, req.logical)
+    local ok, w, h, scale = pcall(captureTo, s, path, format, req.logical, capture.region)
     if shown and overlay == shown then shown.canvas:show() end
     if not jobs[job] then return end
     jobs[job].timer = nil
     if ok then
-      jobs[job].result = { ok = true, path = path, width = w, height = h, format = format }
+      jobs[job].result = {
+        ok = true, path = path, width = w, height = h, format = format, scale = scale,
+        address = capture.address, frame = capture.frame, region = capture.region,
+      }
     else
       jobs[job].result = { ok = false, error = tostring(w) }
     end

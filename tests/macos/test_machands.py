@@ -2025,6 +2025,99 @@ class OriginTest(MacTest):
         self.assertEqual(self.landed(session, "move", x=10, y=20, steps=None, duration=None), [10, 20])
 
 
+class ScreenshotTest(MacTest):
+    def hides(self):
+        return self.mac.do("look")["hides"]
+
+    def capture(self, screen=None, **args):
+        session = self.mac.raw({"op": "hello", "monitor": screen})["session"]
+        reply = self.finish(self.send(session, "screenshot", **args))
+        self.assertTrue(reply["ok"], reply)
+        image = Path(reply["path"]).read_text()
+        self.assertTrue(image.startswith("%s %dx%d of " % (reply["format"], reply["width"], reply["height"])), (reply, image))
+        return reply, image.split(" of ")[1]
+
+    def test_a_plain_capture_is_the_whole_screen(self):
+        for args, size, scale in (({"logical": True}, (1440, 900), 1), ({}, (2880, 1800), 2), ({"region": None, "address": None, "format": None}, (2880, 1800), 2)):
+            with self.subTest(args):
+                reply, shows = self.capture(**args)
+                self.assertEqual(((reply["width"], reply["height"]), reply["scale"], reply["format"]), (size, scale, "png"))
+                self.assertEqual(shows, "Screen 0,0 1440x900")
+                self.assertFalse({"address", "frame", "region"} & set(reply), reply)
+
+    def test_a_region_is_captured_in_points_of_the_driven_screen(self):
+        for screen, native in (("Screen", 2), ("Second", 1)):
+            for region, whole in (
+                ([10, 20, 300, 200], [10, 20, 300, 200]), ([10.4, 19.5, 299.6, 200.2], [10, 20, 300, 200]), ([0, 0, 1, 1], [0, 0, 1, 1]),
+                ([1180, 420, 100, 200], [1180, 420, 100, 200]),
+            ):
+                for logical, scale in ((True, 1), (False, native)):
+                    with self.subTest(screen=screen, region=region, logical=logical):
+                        reply, shows = self.capture(screen, region=region, logical=logical, format="jpeg")
+                        self.assertEqual(shows, "%s %d,%d %dx%d" % (screen, *whole))
+                        self.assertEqual((reply["width"], reply["height"], reply["scale"]), (whole[2] * scale, whole[3] * scale, scale))
+                        self.assertEqual((reply["region"], reply["format"]), (whole, "jpeg"))
+                        self.assertNotIn("address", reply)
+
+    def test_the_whole_screen_can_be_a_region(self):
+        self.assertEqual(self.capture(region=[0, 0, 1440, 900])[1], "Screen 0,0 1440x900")
+
+    def test_a_window_is_captured_where_it_is_visible(self):
+        for screen, address, frame, visible, native in (
+            ("Screen", "501", [100, 200, 800, 600], [100, 200, 800, 600], 2), ("Screen", 502, [-100.5, 649.5, 501, 400], [0, 650, 400, 250], 2),
+            ("Second", "503", [100, 100, 600, 400], [100, 100, 600, 400], 1),
+        ):
+            for logical, scale in ((True, 1), (False, native)):
+                with self.subTest(address=address, logical=logical):
+                    reply, shows = self.capture(screen, address=address, logical=logical)
+                    self.assertEqual(shows, "%s %d,%d %dx%d" % (screen, *visible))
+                    self.assertEqual((reply["width"], reply["height"], reply["scale"]), (visible[2] * scale, visible[3] * scale, scale))
+                    self.assertEqual((reply["address"], reply["frame"], reply["region"]), (str(address), frame, visible))
+
+    def test_a_pixel_of_a_window_capture_is_the_same_point_in_the_window(self):
+        session = self.hello()
+        reply, _ = self.capture(address="502")
+        px, py = 300, 120
+        x, y = (at / reply["scale"] + reply["region"][i] for i, at in enumerate((px, py)))
+        self.assertTrue(self.send(session, "move", x=x, y=y)["ok"])
+        self.assertTrue(self.send(session, "move", x=x - reply["frame"][0], y=y - reply["frame"][1], origin="window", address="502")["ok"])
+        self.assertEqual([e["point"] for e in self.mac.posted()], [[150, 710]] * 2)
+
+    def test_a_wrong_capture_is_an_error_before_the_overlay_is_hidden(self):
+        session = self.hello()
+        for args, text in (
+            ({"format": "qoi"}, '"format" is "qoi", not "jpeg" or "png"'), ({"format": "PNG"}, '"format" is "PNG", not "jpeg" or "png"'),
+            ({"format": "jpg"}, "not"), ({"format": ""}, "not"), ({"format": 1}, "not"), ({"format": ["png"]}, "not"), ({"format": False}, "not"),
+            ({"region": [0, 0, 10, 10], "address": "501"}, 'an "address" or a "region", not both'),
+            ({"region": [1400, 0, 100, 100]}, '"region" is [1400,0,100,100], not the [x, y, width, height] of a part of the 1440x900 screen'),
+            *(({"region": region}, '"region" is ') for region in (
+                [], [1, 2, 3], [1, 2, 3, 4, 5], [0, 0, 0, 10], [0, 0, 10, 0.4], [0, 0, -10, 10], [-1, 0, 10, 10], [0, -5, 10, 10], [0, 801, 10, 100],
+                [0, 0, 1441, 900], [0, 0, "10", 10], [0, 0, None, 10], [0, 0, 1e300, 10], "0,0,10,10", "1234", 7, {"x": 0, "y": 0, "w": 10, "h": 10}, False,
+            )),
+            ({"address": "999"}, "no window 999"), ({"address": "504"}, "window 504 is minimized, hidden or on another Space"),
+            ({"address": "503"}, "no part of window 503 is on Screen"),
+        ):
+            with self.subTest(args):
+                reply = self.send(session, "screenshot", **args)
+                self.assertFalse(reply["ok"], reply)
+                self.assertIn(text, reply["error"])
+                self.mac.advance(1)
+                self.assertEqual((self.hides(), list(self.mac.state_dir.iterdir())), (0, []))
+
+    def test_the_overlay_is_hidden_for_a_part_too_and_comes_back(self):
+        for args in ({}, {"region": [0, 0, 10, 10]}, {"address": "501"}):
+            with self.subTest(args):
+                before = self.hides()
+                self.assertNotIn("overlay", self.capture(**args)[1])
+                self.assertEqual(self.hides(), before + 1)
+
+    def test_a_screen_that_cannot_be_captured_is_an_error(self):
+        self.mac.set("asleep", True)
+        for args in ({}, {"region": [0, 0, 10, 10]}, {"address": "501"}):
+            with self.subTest(args):
+                self.assertIn("could not be captured", self.finish(self.send(self.hello(), "screenshot", **args))["error"])
+
+
 class PasswordFieldTest(MacTest):
     PASSWORD = "AXSecureTextField"
 
