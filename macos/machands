@@ -184,6 +184,13 @@ class Session:
             "op": "hello", "client": self.client, "monitor": self.monitor, "quiet": self.quiet, "takeover": takeover,
         })
         self.id = self.hello["session"]
+        loaded = self.hello.get("version")
+        if loaded != VERSION:
+            self.close()
+            raise HandsError(
+                "machands is version %s, but the machands.lua loaded in Hammerspoon is version %s; install both files of one "
+                "version, reload the Hammerspoon config, and restart a running serve or mcp" % (VERSION, loaded or "unknown")
+            )
 
     def __call__(self, op, **args):
         try:

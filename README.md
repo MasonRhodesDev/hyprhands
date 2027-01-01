@@ -178,6 +178,9 @@ Setup on the Mac:
    below, so load it only on a Mac where you trust what runs under your account.
 3. Put `machands` on `PATH` and run `machands doctor`.
 
+To update, replace both files and reload the Hammerspoon config, because Hammerspoon keeps the old
+`machands.lua` loaded until then. `machands` refuses to work with a `machands.lua` of another version.
+
 Then:
 
 ```

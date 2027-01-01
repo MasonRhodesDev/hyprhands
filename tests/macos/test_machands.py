@@ -158,7 +158,7 @@ request = json.loads(re.search(r"Machands\\.call\\(\\[(=*)\\[(.*)\\]\\1\\]\\)", 
 with open(%r, "a") as log:
     log.write(request["op"] + " " + request.get("text", "") + "\\n")
 replies = {
-    "hello": {"session": "s", "monitor": {}}, "type": {"pending": "j"}, "result": {"pending": "j"},
+    "hello": {"session": "s", "monitor": {}, "version": %r}, "type": {"pending": "j"}, "result": {"pending": "j"},
     "cancel": {"count": "typed 1 of 3 characters"},
 }
 print(json.dumps(dict({"ok": True}, **replies.get(request["op"], {}))))
@@ -1504,7 +1504,7 @@ class TargetTest(MacTest):
         with tempfile.TemporaryDirectory() as folder:
             log, stand_in = Path(folder, "log"), Path(folder, "hs")
             log.touch()
-            stand_in.write_text(STAND_IN_FOR_HS % (sys.executable, str(log)))
+            stand_in.write_text(STAND_IN_FOR_HS % (sys.executable, str(log), machands.VERSION))
             stand_in.chmod(0o755)
             env = dict(os.environ, MACHANDS_HS=str(stand_in), PYTHONDONTWRITEBYTECODE="1")
             loop = 'for text in one two three; do "%s" "%s" type $text; done' % (sys.executable, MACOS / "machands")
@@ -2260,6 +2260,66 @@ class CommandTest(MacTest):
         self.assertEqual(self.run_command("windows")[0].splitlines(), [
             '501 Notes "Whole" [100, 200, 800, 600]', '502 Maps "Cut" [-100.5, 649.5, 501, 400]', '503 Mail "Elsewhere" [1540, 0, 600, 400]',
         ])
+
+
+class VersionTest(ServeFrames):
+    CLICK = {"op": "click", "x": 10, "y": 20, "origin": "window", "address": "501"}
+
+    def load(self, version):
+        lua = (MACOS / "machands.lua").read_text()
+        stated = 'M.VERSION = "%s"' % machands.VERSION
+        self.assertIn(stated, lua)
+        other = self.mac.state_dir / "other.lua"
+        other.write_text(lua.replace(stated, 'M.VERSION = "%s"' % version if version else "M.VERSION = nil"))
+        self.mac.do("load", str(other))
+        self.mac.advance(6)
+
+    def assertOldLuaNamed(self, error, version):
+        self.assertIn("version " + version, error)
+        self.assertIn("reload the Hammerspoon config", error)
+
+    def assertNothingHappened(self):
+        look = self.mac.do("look")
+        self.assertEqual((look["posted"], look["hides"]), ([], 0))
+        self.mac.advance(3)
+        self.assertEqual(self.mac.do("look")["frames"], 0)
+
+    def test_serve_does_nothing_with_another_lua_version(self):
+        for version in ("0.2.0", None):
+            with self.subTest(version):
+                self.load(version)
+                for reply in self.serve({"op": "hello"}, self.CLICK, {"op": "screenshot"}, {"op": "scroll", "pixels": 40, "axis": "horizontal"}):
+                    self.assertFalse(reply["ok"])
+                    self.assertOldLuaNamed(reply["error"], version or "unknown")
+                self.assertNothingHappened()
+
+    def test_the_command_and_the_tools_do_nothing_with_another_lua_version(self):
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        self.load("0.2.0")
+        with self.assertRaises(SystemExit) as stopped:
+            machands.main(["click", "10", "20", "--window", "501"])
+        self.assertOldLuaNamed(str(stopped.exception), "0.2.0")
+        for tool, args in (("click", {"x": 10, "y": 20, "window": "501"}), ("scroll", {"pixels": 40}), ("screenshot", {})):
+            with self.subTest(tool):
+                with self.assertRaises(machands.HandsError) as refused:
+                    machands.run_tool(tool, args)
+                self.assertOldLuaNamed(str(refused.exception), "0.2.0")
+        self.assertNothingHappened()
+
+    def test_a_running_client_stops_when_another_version_is_loaded_and_goes_on_latched_when_its_own_is_back(self):
+        session = machands.Session("test")
+        self.load("0.2.0")
+        for _ in range(2):
+            with self.assertRaises(machands.HandsError) as refused:
+                session("click", x=10, y=20)
+            self.assertOldLuaNamed(str(refused.exception), "0.2.0")
+        self.mac.reload()
+        self.mac.advance(6)
+        with self.assertRaises(machands.HandsError) as latched:
+            session("click", x=10, y=20)
+        self.assertIn("lost this session", str(latched.exception))
+        self.assertTrue(session("state")["takeover"])
+        self.assertEqual(self.mac.posted(), [])
 
 
 class PasswordFieldTest(MacTest):
