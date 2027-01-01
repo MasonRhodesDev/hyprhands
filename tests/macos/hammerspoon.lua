@@ -87,6 +87,8 @@ end
 local function encoded(value)
   if type(value) == "string" then
     return '"' .. string.gsub(value, '[%c"\\]', function(c) return string.format("\\u%04x", string.byte(c)) end) .. '"'
+  elseif type(value) == "number" then
+    return tostring(math.tointeger(value) or value)
   elseif type(value) ~= "table" then
     return tostring(value)
   end

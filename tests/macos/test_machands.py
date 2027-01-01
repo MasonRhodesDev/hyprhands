@@ -1,3 +1,4 @@
+import base64
 import importlib.machinery
 import importlib.util
 import io
@@ -446,16 +447,21 @@ class OrphanTypingTest(MacTest):
             self.assertEqual(self.mac.typed(), before)
 
 
-class ServeTest(MacTest):
+class ServeFrames(MacTest):
     def serve(self, *requests):
         out = self.piped(lambda: machands.serve(None), frames(*requests))
         replies = []
         while out:
             (n,) = struct.unpack(">I", out[:4])
-            replies.append(json.loads(out[4:4 + n]))
+            reply = json.loads(out[4:4 + n])
             out = out[4 + n:]
+            if "blob" in reply:
+                reply["image"], out = out[:reply["blob"]].decode(), out[reply["blob"]:]
+            replies.append(reply)
         return replies
 
+
+class ServeTest(ServeFrames):
     @mock.patch.object(machands, "JOB_TIMEOUT", 10)
     def test_a_timeout_ends_the_typing_and_the_retry_is_whole(self):
         self.mac.set("lag", 0.1)
@@ -2118,6 +2124,138 @@ class ScreenshotTest(MacTest):
                 self.assertIn("could not be captured", self.finish(self.send(self.hello(), "screenshot", **args))["error"])
 
 
+def wheel(events):
+    return [(e["offsets"], e["unit"]) for e in events if e["kind"] == "scrollWheel"]
+
+
+class ServeOptionsTest(ServeFrames):
+    def test_a_capture_arrives_with_what_turns_a_pixel_into_a_point(self):
+        _, whole, null, region, window = self.serve(
+            {"op": "hello"}, {"op": "screenshot", "logical": True}, {"op": "screenshot", "format": None, "region": None},
+            {"op": "screenshot", "format": "png", "region": [10, 20, 30, 40]}, {"op": "screenshot", "address": "502", "logical": True},
+        )
+        self.assertEqual(whole["image"], "jpeg 1440x900 of Screen 0,0 1440x900")
+        self.assertEqual(null["image"], "jpeg 2880x1800 of Screen 0,0 1440x900")
+        self.assertEqual(region["image"], "png 60x80 of Screen 10,20 30x40")
+        self.assertEqual((region["width"], region["height"], region["scale"], region["region"]), (60, 80, 2, [10, 20, 30, 40]))
+        self.assertEqual(window["image"], "jpeg 400x250 of Screen 0,650 400x250")
+        self.assertEqual((window["address"], window["frame"], window["region"]), ("502", [-100.5, 649.5, 501, 400], [0, 650, 400, 250]))
+        self.assertEqual(list(self.mac.state_dir.iterdir()), [])
+
+    def test_what_the_mac_cannot_do_is_an_error_and_the_next_request_is_served(self):
+        wrong = [
+            {"op": "screenshot", "format": "qoi"}, {"op": "screenshot", "region": [0, 0, 0, 0]}, {"op": "screenshot", "address": "504"},
+            {"op": "click", "x": 1, "y": 2, "button": "middle"}, {"op": "move", "x": 1, "y": 2, "steps": 5},
+            {"op": "scroll", "pixels": 0.5}, {"op": "click", "x": 900, "y": 2, "origin": "window", "address": "501"},
+        ]
+        replies = self.serve({"op": "hello"}, *wrong, {"op": "click", "x": 1, "y": 2, "origin": "window", "address": "501"})
+        self.assertEqual([r["ok"] for r in replies], [True] + [False] * len(wrong) + [True])
+        self.assertEqual({tuple(e["point"]) for e in self.mac.posted()}, {(101, 202)})
+
+    def test_a_flick_is_answered_when_it_is_over(self):
+        began = self.mac.clock()
+        _, flick = self.serve({"op": "hello"}, {"op": "scroll", "pixels": -900, "axis": "horizontal", "flick": True, "duration": 400})
+        self.assertEqual(flick, {"ok": True})
+        self.assertEqual(sum(offsets[0] for offsets, _ in wheel(self.mac.posted())), 900)
+        self.assertGreater(self.mac.clock() - began, 0.4)
+
+    def test_a_flick_stops_when_nobody_reads_the_replies(self):
+        self.when("scroll", lambda: self.mac.at_time.append((self.mac.clock() + 1, self.reader_goes)))
+        with self.assertRaises((BrokenPipeError, ValueError)):
+            self.serve({"op": "hello"}, {"op": "scroll", "pixels": 100000, "flick": True, "duration": 10000})
+        before = wheel(self.mac.posted())
+        self.assertLess(0, -sum(offsets[1] for offsets, _ in before))
+        self.assertLess(-sum(offsets[1] for offsets, _ in before), 60000)
+        self.mac.advance(10)
+        self.assertEqual(wheel(self.mac.posted()), before)
+
+    def reader_goes(self):
+        self.reader.close()
+
+
+class CommandTest(MacTest):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        self.out = str(self.mac.state_dir / "out.png")
+
+    def run_command(self, *argv):
+        before = len(self.mac.posted())
+        with tempfile.TemporaryFile("w+") as stdout, mock.patch.object(sys, "stdout", stdout):
+            machands.main([str(arg) for arg in argv])
+            stdout.seek(0)
+            return stdout.read(), self.mac.posted()[before:]
+
+    def refusal(self, *argv):
+        before = self.mac.posted()
+        with self.assertRaises(SystemExit) as stopped:
+            self.run_command(*argv)
+        self.assertEqual(self.mac.posted(), before)
+        return str(stopped.exception)
+
+    def test_scroll_says_every_option(self):
+        for argv, offsets, unit, point in (
+            (["3"], [0, -9], "line", None), (["-3"], [0, 9], "line", None), (["2000"], [0, -6000], "line", None),
+            (["--at", 10, 20, "3"], [0, -9], "line", [10, 20]), (["3", "--at", 10, 20], [0, -9], "line", [10, 20]),
+            (["--horizontal", "-3"], [9, 0], "line", None), (["3", "--horizontal"], [-9, 0], "line", None),
+            (["--pixels", "40"], [0, -40], "pixel", None), (["--pixels", "-40", "--horizontal"], [40, 0], "pixel", None),
+            (["--pixels", "40", "--flick", "--duration", "0"], [0, -40], "pixel", None),
+            (["3", "--at", 10, 20, "--window", "501"], [0, -9], "line", [110, 220]), (["--window", "501", "3", "--at", 10, 20], [0, -9], "line", [110, 220]),
+        ):
+            with self.subTest(argv):
+                _, events = self.run_command("scroll", *argv)
+                self.assertEqual(wheel(events), [(offsets, unit)])
+                self.assertEqual([e["point"] for e in events if "point" in e], [point] if point else [])
+
+    def test_a_flick_command_ends_with_the_flick(self):
+        began = self.mac.clock()
+        _, events = self.run_command("scroll", "--pixels", 6000, "--flick", "--duration", 300)
+        self.assertEqual(sum(offsets[1] for offsets, _ in wheel(events)), -6000)
+        self.assertGreater(self.mac.clock() - began, 0.3)
+
+    def test_a_flick_command_that_is_stopped_says_how_far_it_came(self):
+        self.mac.at_time.append((self.mac.clock() + 0.3, lambda: self.mac.do("owner", "keyDown")))
+        with self.assertRaises(SystemExit) as stopped:
+            self.run_command("scroll", "--pixels", 6000, "--flick")
+        done = -sum(offsets[1] for offsets, _ in wheel(self.mac.posted()))
+        self.assertTrue(0 < done < 6000, done)
+        self.assertRegex(str(stopped.exception), "^machands: refused: the owner .*; scrolled %d of 6000 px$" % done)
+
+    def test_click_and_move_point_into_a_window(self):
+        self.mac.set("focused", 502)
+        for command in ("click", "move"):
+            for argv, point in (([10, 20], [10, 20]), ([10, 20, "--window", "501"], [110, 220]), (["--window", "501", 10, 20], [110, 220]), ([200, 20, "--window"], [99.5, 669.5])):
+                with self.subTest(command=command, argv=argv):
+                    self.assertEqual({tuple(e["point"]) for e in self.run_command(command, *argv)[1]}, {tuple(point)})
+
+    def test_shot_says_where_a_part_of_the_screen_is(self):
+        for argv, image, where in (
+            ([], "jpeg 1440x900 of Screen 0,0 1440x900", ""), (["--native", "--png"], "png 2880x1800 of Screen 0,0 1440x900", ""),
+            (["--region", 10, 20, 30, 40], "jpeg 30x40 of Screen 10,20 30x40", " at 10,20"),
+            (["--window", 502, "--native"], "jpeg 800x500 of Screen 0,650 400x250", " at 0,650"),
+        ):
+            with self.subTest(argv):
+                printed, _ = self.run_command("shot", "--out", self.out, *argv)
+                self.assertEqual(Path(self.out).read_text(), image)
+                self.assertEqual(printed, "%s %s%s\n" % (self.out, image.split()[1], where))
+
+    def test_a_wrong_command_is_an_error(self):
+        for argv, text in (
+            (["scroll"], "needs notches or pixels"), (["scroll", "--window", "3"], "needs notches or pixels"), (["scroll", "--horizontal"], "needs"),
+            (["scroll", "3", "--pixels", "40"], "not both"), (["scroll", "3", "--flick"], 'needs "pixels"'), (["scroll", "3", "--duration", "5"], 'needs "flick"'),
+            (["scroll", "--pixels", "0.5"], "whole px"), (["click", 900, 20, "--window", "501"], "outside"), (["move", 10, 20, "--window", "999"], "no window 999"),
+            (["click", 10, 20, "--window"], "no front window"), (["shot", "--out", self.out, "--region", 0, 0, 10, 10, "--window", "501"], "not both"),
+            (["shot", "--out", self.out, "--window", "504"], "minimized"),
+        ):
+            with self.subTest(argv):
+                self.assertIn(text, self.refusal(*argv))
+
+    def test_windows_lists_what_can_be_pointed_into(self):
+        self.assertEqual(self.run_command("windows")[0].splitlines(), [
+            '501 Notes "Whole" [100, 200, 800, 600]', '502 Maps "Cut" [-100.5, 649.5, 501, 400]', '503 Mail "Elsewhere" [1540, 0, 600, 400]',
+        ])
+
+
 class PasswordFieldTest(MacTest):
     PASSWORD = "AXSecureTextField"
 
@@ -2169,6 +2307,72 @@ class McpTest(MacTest):
     def test_both_halves_state_one_version(self):
         reply = self.talk(b'{"id":1,"method":"initialize"}')[0]
         self.assertEqual(reply["result"]["serverInfo"]["version"], self.mac.raw({"op": "doctor"})["version"])
+
+    def use(self, name, **arguments):
+        line = json.dumps({"id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}).encode()
+        before = len(self.mac.posted())
+        result = self.talk(line)[0]["result"]
+        return result["content"], result.get("isError", False), self.mac.posted()[before:]
+
+    def test_every_capture_names_the_point_of_its_first_pixel(self):
+        for arguments, image, note in (
+            ({}, "jpeg 1440x900 of Screen 0,0 1440x900", "image 1440x900, 1 px per point, the top left pixel is the screen point 0,0"),
+            ({"native": True}, "jpeg 2880x1800 of Screen 0,0 1440x900", "image 2880x1800, 2 px per point, the top left pixel is the screen point 0,0"),
+            ({"region": [10, 20, 30, 40]}, "jpeg 30x40 of Screen 10,20 30x40", "image 30x40, 1 px per point, the top left pixel is the screen point 10,20"),
+            ({"window": "502", "native": True}, "jpeg 800x500 of Screen 0,650 400x250", "image 800x500, 2 px per point, the top left pixel is the screen point 0,650"),
+        ):
+            with self.subTest(arguments):
+                (picture, text), failed, _ = self.use("screenshot", **arguments)
+                self.assertFalse(failed)
+                self.assertEqual(base64.b64decode(picture["data"]).decode(), image)
+                self.assertEqual(text["text"], "screen Screen, 1440x900 points, " + note)
+
+    def test_click_and_scroll_reach_into_a_window(self):
+        self.mac.set("focused", 502)
+        for tool, arguments in (("click", {}), ("scroll", {"notches": 1}), ("scroll", {"pixels": 9, "flick": True, "duration": 20})):
+            for window, x, point in (("501", 10, (110, 220)), ("front", 200, (99.5, 669.5)), (None, 10, (10, 20))):
+                with self.subTest(tool=tool, window=window):
+                    _, failed, events = self.use(tool, x=x, y=20, window=window, **arguments)
+                    self.assertFalse(failed)
+                    self.assertEqual({tuple(e["point"]) for e in events if "point" in e}, {point})
+
+    def test_scroll_takes_every_option(self):
+        for arguments, events, text in (
+            ({"notches": 3}, [([0, -9], "line")], "scrolled 3"), ({"notches": -3, "axis": "horizontal"}, [([9, 0], "line")], "scrolled -3"),
+            ({"pixels": 40}, [([0, -40], "pixel")], "scrolled 40 px"),
+            ({"pixels": -40, "axis": "horizontal", "flick": True, "duration": 0}, [([40, 0], "pixel")], "scrolled -40 px"),
+        ):
+            with self.subTest(arguments):
+                content, failed, posted = self.use("scroll", **arguments)
+                self.assertEqual((content[0]["text"], failed, wheel(posted)), (text, False, events))
+
+    def test_a_wrong_option_is_an_error(self):
+        for tool, arguments, text in (
+            ("scroll", {}, "needs notches or pixels"), ("scroll", {"x": 10, "y": 20, "window": "501"}, "needs notches or pixels"),
+            ("scroll", {"notches": 1, "pixels": 1}, "not both"), ("scroll", {"notches": 1, "x": 10}, "y must be a number"),
+            ("click", {"x": 10, "y": 20, "window": "504"}, "minimized"), ("click", {"x": 10, "y": 20, "window": "front"}, "no front window"),
+            ("click", {"x": 10, "y": 20, "button": "middle"}, "button"), ("screenshot", {"region": [0, 0, 10, 10], "window": "501"}, "not both"),
+            ("screenshot", {"region": [0, 0, 0, 0]}, "region"),
+        ):
+            with self.subTest(tool=tool, **arguments):
+                content, failed, events = self.use(tool, **arguments)
+                self.assertTrue(failed)
+                self.assertIn(text, content[0]["text"])
+                self.assertEqual(events, [])
+
+    def test_the_windows_tool_gives_the_ids_that_the_other_tools_take(self):
+        content, failed, _ = self.use("windows")
+        self.assertFalse(failed)
+        self.assertEqual(content[0]["text"].splitlines()[0], '501 Notes "Whole" [100, 200, 800, 600]')
+        self.assertFalse(self.use("click", x=10, y=20, window=content[0]["text"].split()[0])[1])
+
+    def test_the_tools_can_be_called_as_they_are_listed(self):
+        tools = {t["name"]: t["inputSchema"] for t in self.talk(b'{"id":1,"method":"tools/list"}')[0]["result"]["tools"]}
+        self.assertNotIn("required", tools["scroll"])
+        self.assertLessEqual({"notches", "pixels", "axis", "flick", "duration", "x", "y", "window"}, set(tools["scroll"]["properties"]))
+        self.assertLessEqual({"native", "region", "window"}, set(tools["screenshot"]["properties"]))
+        self.assertIn("window", tools["click"]["properties"])
+        self.assertIn("windows", tools)
 
 
 if __name__ == "__main__":

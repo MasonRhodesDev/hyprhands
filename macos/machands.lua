@@ -5,7 +5,7 @@ local types = hs.eventtap.event.types
 local props = hs.eventtap.event.properties
 
 M.TAG = 0x6d616368
-M.VERSION = "0.2.0"
+M.VERSION = "0.3.0"
 
 local HOME = os.getenv("HOME")
 local STATE_DIR = HOME .. "/.local/state/machands"
