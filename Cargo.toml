@@ -22,6 +22,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+xkbcommon = { version = "0.9.0", default-features = false }
 zbus = { version = "5", default-features = false, features = ["async-io"] }
 
 [profile.release]

@@ -43,7 +43,7 @@ person at the desk what it is doing.</sub>
 
 ## Get started
 
-Build it (Rust, edition 2024):
+Build it (Rust, edition 2024, and the development files of libxkbcommon):
 
 ```sh
 cargo install --path .
@@ -118,7 +118,7 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | `down`, `up` | press a mouse `button` (`left` by default, `right`, `middle`) and keep it down, then let it go; with `x` and `y` the pointer moves there first |
 | `drag` | press a `button` at `from`, move to `to` and let go, both `[x, y]` in the same px; `steps` from 1 to 1000 (default 20) spread over a `duration` of 0 to 10000 ms (default 400) |
 | any of these with `origin: "window"` | every point counts from the top left of a window's frame, still in logical px: the window with the `address`, or the agent's window without one; a point outside the visible part of the window is refused, and so is an `address` without `origin: "window"` |
-| `key` | a `combo` like `ctrl+shift+t`; `allow_bind` to trigger one of your binds |
+| `key` | a `combo` like `ctrl+shift+t`, pressed where your `input:kb_layout` has those keys, so it reaches binds by name and by `code:`; `allow_bind` to trigger one of your binds |
 | `type` | any Unicode `text` |
 | `launch`, `spawn` | an `argv`; `launch` waits for its window |
 | `focus`, `bring` | a window by `address`; `bring` moves it to the driven monitor |

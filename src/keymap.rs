@@ -1,13 +1,15 @@
 //! XKB keymaps generated for exactly the keys an input needs, so typing is layout-independent
-//! and unicode-correct: the Nth key of the keymap produces the Nth character.
+//! and unicode-correct: the Nth key of a text's keymap produces the Nth character.
 //!
 //! Approach from hypruse's `wire.py` (MIT, Ilyas Khallouki), itself after wtype: characters as
 //! `U<hex>` keysyms, and a combo's modifiers as real keys with a `modifier_map`, pressed and
 //! released like a physical keyboard's, so no modifier-mask numbering has to be agreed on.
 
-use anyhow::{Result, bail};
+use crate::layout::{self, Layout};
+use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
 use std::fmt::Write;
+use xkbcommon::xkb::{self, Keysym};
 
 /// xkb keycode = evdev code + 8.
 pub const KEYCODE_BASE: u32 = 8;
@@ -18,12 +20,17 @@ pub struct Keymap {
     pub codes: HashMap<String, u32>,
 }
 
-fn build(entries: &[(String, String)], modmap: &[(String, String)]) -> Keymap {
+struct Entry {
+    label: String,
+    keysym: String,
+    code: u32,
+}
+
+fn build(entries: &[Entry], modmap: &[(String, String)]) -> Keymap {
     let mut kc = String::new();
     let mut sy = String::new();
     let mut codes = HashMap::new();
-    for (i, (label, keysym)) in entries.iter().enumerate() {
-        let code = KEYCODE_BASE + 1 + i as u32;
+    for Entry { label, keysym, code } in entries {
         let _ = writeln!(kc, "    <{label}> = {code};");
         let _ = writeln!(sy, "    key <{label}> {{ [ {keysym} ] }};");
         codes.insert(label.clone(), code - KEYCODE_BASE);
@@ -36,7 +43,7 @@ fn build(entries: &[(String, String)], modmap: &[(String, String)]) -> Keymap {
          xkb_types {{ include \"complete\" }};\n  xkb_compat {{ include \"complete\" }};\n  \
          xkb_symbols \"(unnamed)\" {{\n{sy}  }};\n}};\n",
         min = KEYCODE_BASE,
-        max = KEYCODE_BASE + entries.len() as u32 + 1,
+        max = entries.iter().map(|e| e.code).max().unwrap_or(KEYCODE_BASE) + 1,
     );
     Keymap { text, codes }
 }
@@ -54,7 +61,10 @@ pub fn for_text(text: &str) -> (Keymap, Vec<char>) {
             chars.push(ch);
         }
     }
-    let entries: Vec<(String, String)> = chars.iter().enumerate().map(|(i, c)| (format!("C{i}"), unicode_keysym(*c))).collect();
+    let entries: Vec<Entry> = (0..)
+        .zip(&chars)
+        .map(|(i, c)| Entry { label: format!("C{i}"), keysym: unicode_keysym(*c), code: KEYCODE_BASE + 1 + i })
+        .collect();
     (build(&entries, &[]), chars)
 }
 
@@ -62,9 +72,7 @@ pub fn for_text(text: &str) -> (Keymap, Vec<char>) {
 #[derive(Debug, PartialEq)]
 pub struct Combo {
     pub mods: Vec<&'static str>,
-    /// The key as named in the combo (`t`, `Left`, `F5`), for matching the owner's binds.
-    pub key: String,
-    pub keysym: String,
+    pub keysym: Keysym,
 }
 
 const MODS: [(&str, &str, &str); 5] = [
@@ -113,18 +121,23 @@ pub fn parse_combo(combo: &str) -> Result<Combo> {
             None => bail!("unknown modifier {m:?} in {combo:?}"),
         }
     }
+    let function_key = key.strip_prefix(['F', 'f']).filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
     let keysym = if let Some(k) = named_key(key) {
-        k.to_owned()
-    } else if key.len() > 1 && key[1..].chars().all(|c| c.is_ascii_digit()) && key.starts_with(['F', 'f']) {
-        format!("F{}", &key[1..])
-    } else if key.chars().count() == 1 {
+        keysym(k)
+    } else if let Some(n) = function_key {
+        keysym(&format!("F{n}"))
+    } else if let Ok(c) = key.parse::<char>() {
         // a letter combined with ctrl/alt means the lowercase key, as a physical keyboard sends
-        let c = key.chars().next().unwrap();
-        unicode_keysym(if mods.is_empty() { c } else { c.to_ascii_lowercase() })
+        xkb::utf32_to_keysym(u32::from(if mods.is_empty() { c } else { c.to_ascii_lowercase() }))
     } else {
         bail!("unknown key {key:?} in {combo:?}");
     };
-    Ok(Combo { mods, key: named_key(key).map_or_else(|| (*key).to_owned(), str::to_owned), keysym })
+    let keysym = layout::real(keysym).ok_or_else(|| anyhow!("unknown key {key:?} in {combo:?}"))?;
+    Ok(Combo { mods, keysym })
+}
+
+fn keysym(name: &str) -> Keysym {
+    xkb::keysym_from_name(name, xkb::KEYSYM_NO_FLAGS)
 }
 
 /// The real-modifier bit for a combo modifier name, in xkb's fixed order (Shift, Lock, Control,
@@ -135,16 +148,20 @@ pub fn mod_mask(name: &str) -> u32 {
 }
 
 /// The keymap for one combo: its modifier keys (`M_<name>`) plus the key (`KEY`).
-pub fn for_combo(combo: &Combo) -> Keymap {
-    let mut entries = Vec::new();
+pub fn for_combo(combo: &Combo, layout: &Layout) -> Result<Keymap> {
+    let mut unused = layout.unused();
+    let mut entry = |label: String, sym: Keysym| {
+        let code = layout.position(sym).or_else(|| unused.next()).context("the keyboard layout has no free key")?;
+        anyhow::Ok(Entry { label, keysym: xkb::keysym_get_name(sym), code })
+    };
+    let mut entries = vec![entry("KEY".to_owned(), combo.keysym)?];
     let mut modmap = Vec::new();
     for m in &combo.mods {
-        let (_, keysym, xkb_mod) = MODS.iter().find(|(n, _, _)| n == m).unwrap();
-        entries.push((format!("M_{m}"), (*keysym).to_owned()));
+        let (_, name, xkb_mod) = MODS.iter().find(|(n, _, _)| n == m).unwrap();
+        entries.push(entry(format!("M_{m}"), keysym(name))?);
         modmap.push(((*xkb_mod).to_owned(), format!("M_{m}")));
     }
-    entries.push(("KEY".to_owned(), combo.keysym.clone()));
-    build(&entries, &modmap)
+    Ok(build(&entries, &modmap))
 }
 
 #[cfg(test)]
@@ -163,25 +180,53 @@ mod tests {
 
     #[test]
     fn combos_parse_to_modifier_keys_and_a_keysym() {
-        assert_eq!(
-            parse_combo("ctrl+shift+T").unwrap(),
-            Combo { mods: vec!["ctrl", "shift"], key: "T".into(), keysym: "U0074".into() }
-        );
-        assert_eq!(parse_combo("esc").unwrap().keysym, "Escape");
-        assert_eq!(parse_combo("alt+Left").unwrap(), Combo { mods: vec!["alt"], key: "Left".into(), keysym: "Left".into() });
-        assert_eq!(parse_combo("super+enter").unwrap().key, "Return", "matched against binds by keysym name");
-        assert_eq!(parse_combo("F5").unwrap().keysym, "F5");
-        assert_eq!(parse_combo("A").unwrap().keysym, "U0041", "a bare capital types a capital");
-        assert!(parse_combo("hyper+x").is_err());
-        assert!(parse_combo("").is_err());
+        let parsed = |combo| parse_combo(combo).map(|c| (c.mods, xkb::keysym_get_name(c.keysym))).unwrap();
+        assert_eq!(parsed("ctrl+shift+T"), (vec!["ctrl", "shift"], "t".into()));
+        assert_eq!(parsed("alt+Left"), (vec!["alt"], "Left".into()));
+        assert_eq!(parsed("super+enter"), (vec!["super"], "Return".into()));
+        assert_eq!(parsed("esc").1, "Escape");
+        assert_eq!(parsed("F5").1, "F5");
+        assert_eq!(parsed("f").1, "f");
+        assert_eq!(parsed("A").1, "A", "a bare capital types a capital");
+        assert_eq!(parsed("€").1, "EuroSign");
+        for unknown in ["hyper+x", "", "F99", "nokey"] {
+            assert!(parse_combo(unknown).is_err(), "{unknown}");
+        }
+    }
+
+    fn pressed(combo: &str, layout: &Layout) -> Keymap {
+        for_combo(&parse_combo(combo).unwrap(), layout).unwrap()
     }
 
     #[test]
-    fn a_combo_keymap_maps_its_modifiers() {
-        let km = for_combo(&parse_combo("ctrl+a").unwrap());
+    fn a_combo_presses_the_keys_where_the_owners_layout_has_them() {
+        let km = pressed("ctrl+alt+shift+v", &layout::named("us", ""));
+        assert_eq!([km.codes["M_ctrl"], km.codes["M_alt"], km.codes["M_shift"], km.codes["KEY"]], [29, 56, 42, 47]);
         assert!(km.text.contains("key <M_ctrl> { [ Control_L ] };"));
+        assert!(km.text.contains("key <KEY> { [ v ] };"));
         assert!(km.text.contains("modifier_map Control { <M_ctrl> };"));
-        assert_eq!((km.codes["M_ctrl"], km.codes["KEY"]), (1, 2));
+        assert_eq!(pressed("ctrl+z", &layout::named("us", "")).codes["KEY"], 44);
+        assert_eq!(pressed("ctrl+z", &layout::named("de", "")).codes["KEY"], 21);
         assert_eq!([mod_mask("shift"), mod_mask("ctrl"), mod_mask("alt"), mod_mask("super"), mod_mask("altgr")], [1, 4, 8, 64, 128]);
+    }
+
+    #[test]
+    fn a_key_the_layout_lacks_gets_a_position_without_a_symbol() {
+        let us = layout::named("us", "");
+        let km = pressed("ctrl+é", &us);
+        assert_eq!(us.unmodified(km.codes["KEY"] + KEYCODE_BASE), None);
+        assert!(km.text.contains("key <KEY> { [ eacute ] };"));
+    }
+
+    #[test]
+    fn every_combo_keymap_compiles_to_the_keysym_it_is_for() {
+        let us = layout::named("us", "");
+        for combo in ["3", "ctrl+3", "€", "漢", "?", "super+enter", "altgr+e", "ctrl+alt+shift+super+F12"] {
+            let km = pressed(combo, &us);
+            let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+            let compiled = xkb::Keymap::new_from_string(&context, km.text, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS).unwrap();
+            let sym = xkb::State::new(&compiled).key_get_one_sym((km.codes["KEY"] + KEYCODE_BASE).into());
+            assert_eq!(sym, parse_combo(combo).unwrap().keysym, "{combo}");
+        }
     }
 }

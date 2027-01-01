@@ -288,9 +288,8 @@ impl Wl {
     /// Press a combo: modifiers down in order, the key, then everything up in reverse. A virtual
     /// keyboard's modifier keys do not set modifier state by themselves: clients read Ctrl and
     /// friends from the `modifiers` request, so each press and release updates it too (as wtype does).
-    pub fn combo(&mut self, combo: &Combo) -> Result<()> {
-        let km = keymap::for_combo(combo);
-        self.load_keymap(&km)?;
+    pub fn combo(&mut self, combo: &Combo, km: &Keymap) -> Result<()> {
+        self.load_keymap(km)?;
         let mods: Vec<(u32, u32)> = combo.mods.iter().map(|m| (km.codes[&format!("M_{m}")], keymap::mod_mask(m))).collect();
         let mut mask = 0;
         for (code, bit) in &mods {

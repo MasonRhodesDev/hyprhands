@@ -15,6 +15,7 @@ mod draw;
 mod format;
 mod keyboards;
 mod keymap;
+mod layout;
 mod cursor;
 mod notify;
 mod overlay;
