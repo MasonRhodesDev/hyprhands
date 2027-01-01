@@ -17,7 +17,7 @@ person at the desk what it is doing.</sub>
 
 | | |
 |---|---|
-| **See** | Capture the screen or a region, sent as raw QOI bytes, never base64. |
+| **See** | Capture the screen, a region or one window, sent as raw QOI or PNG bytes, never base64. |
 | **Read** | Walk an app's accessibility tree and return it as XML, plus the visible text as lines, so an agent can often skip OCR. |
 | **Act** | Move, click, drag, hold a mouse button, scroll, press key combos and type any Unicode text, independent of your keyboard layout. |
 | **Manage apps** | Launch an app and wait for its window, focus or bring a window, find one by class. |
@@ -108,7 +108,7 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | op | does |
 |---|---|
 | `hello`, `state` | the driven monitor; the agent's window, the cursor, and whether you took over |
-| `screenshot` | `region` optional; replies with QOI bytes |
+| `screenshot` | the monitor, a `region` `[x, y, width, height]` of it, or the window with an `address`; `format` is `qoi` (default) or `png` |
 | `tree` | the accessibility tree as XML, each node with actions carrying a `ref`; `text: true` adds the visible lines |
 | `config` | your loaded binds and keyboard options |
 | `find_window` | a window's address by `class` |
@@ -117,6 +117,7 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | `scroll` with `axis`, `pixels` or `flick` | `axis` is `vertical` (default) or `horizontal`; `pixels` is a finer amount than `notches`, from -100000 to 100000 and positive for down or right, sent as a smooth scroll of that length (a notch is sent as 15), and the app decides how far it moves; `flick: true` spreads the `pixels` over a `duration` of 0 to 10000 ms (default 1000), starts at about five times the average speed and decays, and stops with an error if you take over on the way |
 | `down`, `up` | press a mouse `button` (`left` by default, `right`, `middle`) and keep it down, then let it go; with `x` and `y` the pointer moves there first |
 | `drag` | press a `button` at `from`, move to `to` and let go, both `[x, y]` in the same px; `steps` from 1 to 1000 (default 20) spread over a `duration` of 0 to 10000 ms (default 400) |
+| any of these with `origin: "window"` | every point counts from the top left of a window's frame, still in logical px: the window with the `address`, or the agent's window without one; a point outside the visible part of the window is refused |
 | `key` | a `combo` like `ctrl+shift+t`; `allow_bind` to trigger one of your binds |
 | `type` | any Unicode `text` |
 | `launch`, `spawn` | an `argv`; `launch` waits for its window |
@@ -124,6 +125,16 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | `action` | an AT-SPI action by `name` (`click`, `press`, ...) on the node whose `ref` the tree gave; replies `accepted` |
 
 Every input request takes an optional `caption`, shown on screen while it runs.
+
+A screenshot with an `address` copies the part of the monitor inside the window's frame, without the
+border. Another window or a panel that covers the window is in the picture too, and a click at that
+point lands on it. The window must be on the workspace that the driven monitor shows, so `focus` or
+`bring` it first. The reply has the whole `frame` and the captured `region`, both `[x, y, width,
+height]` in the monitor's logical px. They differ only when part of the window is off the monitor.
+For a pixel at `px`, `py` and the `scale` from the reply, the point to click is `px / scale +
+region[0]`, `py / scale + region[1]`. If the whole window is on the monitor, `px / scale`, `py /
+scale` with `origin: "window"` is the same point.
+
 A held button is let go when the session pauses or stops, when the connection drops, and on SIGTERM,
 SIGINT and SIGHUP. Moving the mouse past the tolerance during a hold pauses the session, however fast
 requests arrive. An `up` is refused during the pause and fails with "not held" after it.
@@ -183,7 +194,8 @@ machands stop | resume            refuse all input until resume
 request matches. `launch` and `spawn` take an `app` name with an optional `url` and `args` instead
 of an `argv`. They and `bring` reply once the window is in front, or with an error after 20 seconds.
 `tree` replies with a list of `nodes` instead of XML.
-`screenshot` replies with JPEG or PNG and ignores `region`. There is no `config`, `action`, `down`, `up` or `drag`,
+`screenshot` replies with JPEG or PNG and ignores `region` and `address`. `origin` is ignored too, so
+every point counts from the top left of the screen. There is no `config`, `action`, `down`, `up` or `drag`,
 and `move` ignores `steps` and `duration` and always jumps. `scroll` takes only `notches` and always
 scrolls vertically, so it ignores `axis`, `pixels`, `flick` and `duration`.
 

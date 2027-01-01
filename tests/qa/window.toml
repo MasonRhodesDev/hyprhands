@@ -1,0 +1,29 @@
+name     = "hyprhands-window"
+profile  = "plain-hyprland"
+snapshot = "session-ready"
+
+[[setup]]
+push = { src = "../../target/release/hyprhands", dst = "/usr/local/bin/hyprhands", mode = "0755" }
+
+[[setup]]
+push = { src = "window-client", dst = "/usr/local/bin/window-client", mode = "0755" }
+
+[[setup]]
+session = "timeout 30 foot true"
+
+[[step]]
+id = "at-scale-1"
+do = { session = "window-client /tmp/scale-1 2>&1" }
+
+[[step]]
+id = "close-the-windows"
+do = { session = "pkill foot; sleep 1" }
+
+[[step]]
+id = "scale-the-monitor"
+do = { hyprctl = ["eval", "hl.monitor({ output = \"Virtual-1\", mode = \"1280x800@60\", position = \"0x0\", scale = 1.25 })"] }
+settle_ms = 1500
+
+[[step]]
+id = "at-scale-1.25"
+do = { session = "window-client /tmp/scale-1.25 2>&1" }
