@@ -171,7 +171,7 @@ impl Wl {
         self.epoch.elapsed().as_millis() as u32
     }
 
-    fn roundtrip(&mut self) -> Result<()> {
+    pub fn roundtrip(&mut self) -> Result<()> {
         self.queue.roundtrip(&mut self.state).context("Wayland roundtrip")?;
         Ok(())
     }

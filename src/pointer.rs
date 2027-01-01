@@ -179,14 +179,11 @@ impl<W: Wire> Pointer<W> {
         if matches!(distance, Distance::Notches(0) | Distance::Pixels(0.0)) {
             return Ok(());
         }
-        {
-            let grip = self.grip();
-            if matches!(*grip, Grip::Closed) {
-                bail!("the session is ending");
-            }
-            self.wire.scroll(axis, distance)?;
+        let grip = self.grip();
+        if matches!(*grip, Grip::Closed) {
+            bail!("the session is ending");
         }
-        self.wire.settle()
+        self.wire.scroll(axis, distance)
     }
 
     pub fn release_all(&self) {
@@ -441,7 +438,6 @@ mod tests {
         p.press(Button::Left).unwrap();
         p.scroll(Axis::Horizontal, Distance::Pixels(0.5)).unwrap();
         assert_eq!(wire.events(), [Down(Button::Left), Scrolled(Axis::Horizontal, Distance::Pixels(0.5))]);
-        assert_eq!(wire.processed(), 2);
         assert!(p.is_holding());
     }
 
@@ -451,11 +447,6 @@ mod tests {
         p.close();
         assert!(p.scroll(Axis::Vertical, Distance::Notches(3)).is_err());
         assert_eq!(wire.events(), []);
-    }
-
-    #[test]
-    fn a_scroll_the_compositor_never_confirms_is_reported() {
-        assert!(Pointer::new(FakeWire::frozen()).scroll(Axis::Vertical, Distance::Notches(3)).is_err());
     }
 
     #[test]

@@ -560,6 +560,7 @@ impl Server {
                     Scroll::Once { axis, distance } => self.pointer.scroll(axis, distance)?,
                     Scroll::Flick(flick) => flick.run(&self.pointer, &mut self.stage()?)?,
                 }
+                self.wl.roundtrip()?;
             }
             "key" => {
                 let combo = keymap::parse_combo(req["combo"].as_str().unwrap_or_default())?;

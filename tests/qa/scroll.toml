@@ -25,10 +25,6 @@ do = { hyprhands = { op = "move", x = 600, y = 400 } }
 settle_ms = 500
 
 [[step]]
-id = "forget-the-start"
-do = { session = ": > /tmp/events.log" }
-
-[[step]]
 id = "plain-scroll-down"
 do = { hyprhands = { op = "scroll", notches = 3 } }
 settle_ms = 100
@@ -64,7 +60,7 @@ do = { session = "received-scrolls 'axis(0, 15.00000000)' 'axis_source(0)' 'axis
 
 [[step]]
 id = "flick"
-do = { hyprhands = { op = "scroll", pixels = 1200, flick = true, duration = 500 } }
+do = { hyprhands = { op = "scroll", x = 200, y = 200, pixels = 1200, flick = true, duration = 500 } }
 settle_ms = 300
 
 [[step]]
