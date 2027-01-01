@@ -8,6 +8,7 @@
 //! only dispatchers that act on windows and the cursor.
 
 use crate::a11y::{self, A11y};
+use crate::close::Close;
 use crate::config::Config;
 use crate::cursor::RobotCursor;
 use crate::drag::{Drag, Glide, Point, Stage};
@@ -15,6 +16,7 @@ use crate::format::Format;
 use crate::hypr::{self, EventHub, Instance, Monitor};
 use crate::keyboards::{self, Evdev, KeySource};
 use crate::keymap;
+use crate::launch::{self, Floating};
 use crate::notify::{Lasts, Notifier};
 use crate::overlay::{self, Overlay};
 use crate::pointer::{Button, CLICK_SETTLE, Pointer, VirtualPointer, Wire};
@@ -36,8 +38,9 @@ pub const DEFAULT_TOLERANCE: f64 = 64.0;
 pub const DEFAULT_RESUME_IDLE: u64 = 5;
 const CURSOR_POLL: Duration = Duration::from_millis(100);
 const LAUNCH_WAIT: Duration = Duration::from_secs(10);
+const CLOSE_WAIT: Duration = Duration::from_secs(3);
 /// Ops that put input on the seat: refused once the owner took over or pressed the panic file.
-const INPUT_OPS: [&str; 13] = ["click", "down", "up", "drag", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn", "action"];
+const INPUT_OPS: [&str; 14] = ["click", "down", "up", "drag", "move", "scroll", "key", "type", "focus", "bring", "close", "launch", "spawn", "action"];
 const OPS_THAT_NEVER_WARP: [&str; 5] = ["move", "scroll", "down", "up", "drag"];
 const OPS_AT_A_POINT: [&str; 6] = ["move", "click", "down", "up", "drag", "scroll"];
 
@@ -634,6 +637,7 @@ impl Server {
                 self.focus(addr)?;
                 self.claimed = Some(addr.to_owned());
             }
+            "close" => return self.close(Close::parse(req)?),
             "launch" => return self.launch(req),
             "action" => {
                 let reference = req["ref"].as_str().ok_or_else(|| anyhow!("missing ref"))?;
@@ -674,23 +678,40 @@ impl Server {
     /// Start an app on the driven monitor's workspace and wait for its window to open.
     fn launch(&mut self, req: &Value) -> Result<Value> {
         let argv = argv(req)?;
-        let ws = hypr::monitors(&self.hypr)?.into_iter().find(|m| m.name == self.monitor.name).map_or(1, |m| m.workspace);
+        let monitor = hypr::monitors(&self.hypr)?.into_iter().find(|m| m.name == self.monitor.name);
+        let ws = monitor.as_ref().map_or(1, |m| m.workspace);
+        let floating = Floating::parse(req, monitor.as_ref().unwrap_or(&self.monitor))?;
+        if floating.is_some() {
+            self.monitor = monitor.ok_or_else(|| anyhow!("monitor {} is gone", self.monitor.name))?;
+        }
         let events = self.hub.subscribe();
         let cmd = argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
-        self.hypr.exec_on_workspace(&cmd, ws)?;
-        let deadline = Instant::now() + LAUNCH_WAIT;
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            match events.recv_timeout(left) {
-                Ok((name, data)) if name == "openwindow" => {
-                    let address = format!("0x{}", data.split(',').next().unwrap_or_default());
-                    self.claimed = Some(address.clone());
-                    return Ok(json!({"address": address}));
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
+        self.hypr.exec_on_workspace(&cmd, ws, floating.as_ref())?;
+        let opened = hypr::wait_for(&events, LAUNCH_WAIT, |name, data| (name == "openwindow").then(|| format!("0x{}", data.split(',').next().unwrap_or_default())));
+        let Some(address) = opened else {
+            return Ok(json!({"address": null, "note": "launched, but no window opened in time (a single-instance app may have reused one)"}));
+        };
+        self.claimed = Some(address.clone());
+        let window = self.client(&address).ok().flatten();
+        Ok(launch::reply(&address, window.as_ref(), floating.as_ref()))
+    }
+
+    fn close(&mut self, close: Close) -> Result<Value> {
+        close.check(&self.hypr.query("clients")?)?;
+        let events = self.hub.subscribe();
+        if close.force {
+            self.hypr.kill_window(close.address)?;
+        } else {
+            self.hypr.close_window(close.address)?;
         }
-        Ok(json!({"address": null, "note": "launched, but no window opened in time (a single-instance app may have reused one)"}))
+        hypr::wait_for(&events, CLOSE_WAIT, |name, data| (name == "closewindow" && Some(data) == close.address.strip_prefix("0x")).then_some(()));
+        if !close.is_done(&self.hypr.query("clients")?) {
+            return Ok(close.still_open());
+        }
+        if self.claimed.as_deref() == Some(close.address) {
+            self.claimed = None;
+        }
+        Ok(json!({"closed": true}))
     }
 }
 
@@ -811,7 +832,8 @@ fn describe(op: &str, req: &Value) -> String {
             let text: String = crate::redact::redact(req["text"].as_str().unwrap_or_default()).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
             format!("type \u{201c}{text}\u{201d}")
         }
-        "focus" | "bring" => format!("{op} window {}", req["address"].as_str().unwrap_or_default()),
+        "close" if req["force"] == true => format!("force window {} to close", req["address"].as_str().unwrap_or_default()),
+        "focus" | "bring" | "close" => format!("{op} window {}", req["address"].as_str().unwrap_or_default()),
         "launch" | "spawn" => format!("{op} {}", req["argv"][0].as_str().unwrap_or_default()),
         "action" => format!("{} an element", req["name"].as_str().unwrap_or("act on")),
         other => other.to_owned(),
@@ -925,6 +947,19 @@ mod tests {
         assert_eq!(describe("down", &json!({})), "hold the button");
         assert_eq!(describe("up", &json!({"x": 10, "y": 20, "button": "left"})), "release at 10, 20");
         assert_eq!(describe("up", &json!({"button": "middle"})), "release the button (middle)");
+    }
+
+    #[test]
+    fn a_close_caption_names_the_window_and_says_when_it_is_forced() {
+        assert_eq!(describe("close", &json!({"address": "0xa"})), "close window 0xa");
+        assert_eq!(describe("close", &json!({"address": "0xa", "force": false})), "close window 0xa");
+        assert_eq!(describe("close", &json!({"address": "0xa", "force": true})), "force window 0xa to close");
+    }
+
+    #[test]
+    fn closing_a_window_is_input_the_owner_can_stop_and_may_warp_the_cursor() {
+        assert!(INPUT_OPS.contains(&"close"));
+        assert!(!OPS_THAT_NEVER_WARP.contains(&"close"));
     }
 
     #[test]

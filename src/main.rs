@@ -8,6 +8,7 @@
 //!   hyprhands bench [--monitor NAME] [--class C] [-n N] read-only timings; sends no input
 
 mod a11y;
+mod close;
 mod config;
 mod hypr;
 mod drag;
@@ -15,6 +16,7 @@ mod draw;
 mod format;
 mod keyboards;
 mod keymap;
+mod launch;
 mod cursor;
 mod notify;
 mod overlay;
