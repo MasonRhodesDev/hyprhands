@@ -137,7 +137,8 @@ For a pixel at `px`, `py` and the `scale` from the reply, the point to click is 
 region[0]`, `py / scale + region[1]`. If the whole window is on the monitor, `px / scale`, `py /
 scale` with `origin: "window"` is the same point.
 
-`close` is refused unless the `address` is exactly that of an open window. Without `force` the app
+`close` is refused unless the `address` is exactly that of an open window. Hyprland gives the address
+of a closed window to a later one, so forget an address once its window is gone. Without `force` the app
 decides, so it can still ask to save and stay open. `force` sends SIGKILL to the process behind the
 window, so unsaved work is lost. It is refused if that process has another window, because the other
 window would close too, and if Hyprland knows no process for the window, which can happen with X11 apps.
