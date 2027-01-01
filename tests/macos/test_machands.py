@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import math
 import os
 import pty
 import select
@@ -1659,6 +1660,250 @@ class ProcessTimeoutTest(MacTest):
                 fault()
                 self.assertFalse(self.finish(self.send(session, op, **args))["ok"])
                 self.assertKept()
+
+
+class ScrollTest(MacTest):
+    def scrolled(self, since=0):
+        return [(e["offsets"], e["unit"]) for e in self.mac.posted()[since:] if e["kind"] == "scrollWheel"]
+
+    def scroll(self, session, **args):
+        before = len(self.mac.posted())
+        self.assertTrue(self.finish(self.send(session, "scroll", **args))["ok"])
+        return self.scrolled(since=before)
+
+    def test_a_plain_scroll_stays_as_it_was(self):
+        session = self.hello()
+        for args, lines in (
+            ({"notches": 3}, -9), ({"notches": -3}, 9), ({"notches": 2000}, -6000), ({"notches": 2.5}, -6), ({"notches": "3"}, -9),
+            ({"notches": "many"}, 0), ({}, 0), ({"lines": 4}, 4), ({"lines": -4}, -4), ({"lines": 2.5}, 2),
+            ({"notches": 1, "axis": None, "pixels": None, "flick": None, "duration": None, "lines": None, "x": None, "y": None}, -3),
+        ):
+            with self.subTest(args):
+                self.assertEqual(self.scroll(session, **args), [([0, lines], "line")])
+        self.assertEqual({e["kind"] for e in self.mac.posted()}, {"scrollWheel"})
+
+    def test_every_amount_goes_along_its_axis_in_its_direction(self):
+        session = self.hello()
+        for amount, unit, size in (
+            ({"notches": 2}, "line", -6), ({"notches": -2}, "line", 6), ({"pixels": 40}, "pixel", -40), ({"pixels": -40.0}, "pixel", 40),
+            ({"lines": 2}, "line", 2), ({"lines": -2}, "line", -2), ({"notches": 1000}, "line", -3000), ({"notches": -1000}, "line", 3000),
+            ({"pixels": 100000}, "pixel", -100000), ({"pixels": -100000}, "pixel", 100000), ({"notches": 2, "flick": False}, "line", -6),
+        ):
+            with self.subTest(amount):
+                self.assertEqual(self.scroll(session, axis="vertical", **amount), [([0, size], unit)])
+                self.assertEqual(self.scroll(session, axis="horizontal", **amount), [([size, 0], unit)])
+        self.assertEqual(self.scroll(session, pixels=40), [([0, -40], "pixel")])
+
+    def test_a_scroll_over_a_point_moves_the_pointer_there_first(self):
+        self.assertTrue(self.send(self.hello(), "scroll", pixels=40, x=10, y=20.5)["ok"])
+        self.assertEqual([(e["kind"], e.get("point")) for e in self.mac.posted()], [("mouseMoved", [10, 20.5]), ("scrollWheel", None)])
+
+    def test_a_wrong_scroll_is_an_error_that_posts_nothing(self):
+        session = self.hello()
+        for wrong in (
+            {"axis": "sideways", "notches": 1}, {"axis": "Vertical", "notches": 1}, {"axis": 1, "notches": 1}, {"axis": "horizontal"},
+            {"axis": "horizontal", "notches": 1001}, {"axis": "horizontal", "notches": -1001}, {"axis": "horizontal", "notches": 2.5},
+            {"axis": "horizontal", "notches": "2"}, {"pixels": 100000.5}, {"pixels": -100001}, {"pixels": "40"}, {"pixels": [40]},
+            {"pixels": 40, "notches": 1}, {"pixels": 40, "notches": 0}, {"pixels": 40, "flick": 1}, {"pixels": 40, "flick": "true"},
+            {"flick": True}, {"flick": False}, {"flick": True, "notches": 3}, {"flick": True, "notches": 3, "pixels": 40},
+            {"duration": 100}, {"notches": 3, "duration": 100}, {"pixels": 40, "duration": 100},
+            {"pixels": 40, "duration": 100, "flick": False}, {"pixels": 40, "flick": True, "duration": 10001},
+            {"pixels": 40, "flick": True, "duration": -1}, {"pixels": 40, "flick": True, "duration": 0.5},
+            {"pixels": 40, "flick": True, "duration": "100"},
+            {"pixels": 0.5}, {"pixels": -7.25, "axis": "horizontal"}, {"pixels": 40.5, "flick": True},
+            {"notches": 1, "lines": 1}, {"pixels": 40, "lines": 1}, {"lines": 1, "flick": True}, {"lines": 1, "duration": 100},
+            {"axis": "horizontal", "lines": 2.5}, {"axis": "horizontal", "lines": "2"}, {"axis": "horizontal", "lines": 3001}, {"lines": "many"},
+        ):
+            with self.subTest(wrong):
+                reply = self.finish(self.send(session, "scroll", x=5, y=6, **wrong))
+                self.assertFalse(reply["ok"], reply)
+                self.assertEqual(self.mac.posted(), [])
+
+    def test_one_coordinate_alone_is_an_error_that_posts_nothing(self):
+        session = self.hello()
+        for amount in ({"notches": 1}, {"pixels": 40}, {"pixels": 40, "flick": True}):
+            for alone, missing in (({"x": 5}, "y"), ({"y": 5}, "x")):
+                with self.subTest(amount=amount, alone=alone):
+                    self.assertIn(missing + " must be a number", self.finish(self.send(session, "scroll", **amount, **alone))["error"])
+                    self.assertEqual(self.mac.posted(), [])
+
+    def test_a_wrong_value_is_named_with_what_it_should_be(self):
+        session = self.hello()
+        for args, text in (
+            ({"axis": "sideways", "notches": 1}, '"axis" is "sideways", not "vertical" or "horizontal"'),
+            ({"axis": "vertical", "notches": 2.5}, '"notches" is 2.5, not a whole number from -1000 to 1000'),
+            ({"pixels": 100001}, '"pixels" is 100001, not a number from -100000 to 100000'),
+            ({"pixels": 0.5}, '"pixels" is 0.5, and the Mac scrolls whole px only'),
+            ({"pixels": 1, "flick": 1}, '"flick" is 1, not true or false'),
+            ({"pixels": 1, "flick": True, "duration": 10001}, '"duration" is 10001, not a whole number from 0 to 10000'),
+            ({"pixels": 1, "duration": 5}, '"duration" needs "flick": true'),
+            ({"flick": True, "notches": 3}, '"flick" needs "pixels", not "notches"'),
+            ({"flick": True}, 'a scroll needs "notches" or "pixels"'),
+            ({"notches": 1, "pixels": 1}, 'a scroll takes "notches" or "pixels", not both'),
+            ({"notches": 1, "lines": 1}, 'a scroll takes "notches" or "lines", not both'),
+        ):
+            with self.subTest(args):
+                self.assertEqual(self.send(session, "scroll", **args)["error"], text)
+
+    def test_the_owner_reads_the_direction_and_the_amount(self):
+        session = self.hello()
+        for args, caption in (
+            ({"notches": 3}, "scroll down 3"), ({"notches": -3}, "scroll up 3"), ({}, "scroll down 0"),
+            ({"axis": "horizontal", "notches": 2}, "scroll right 2"), ({"axis": "horizontal", "notches": -2}, "scroll left 2"),
+            ({"pixels": 40}, "scroll down 40 px"), ({"lines": 2}, "scroll up 2 lines"),
+            ({"axis": "horizontal", "pixels": -1200, "flick": True, "duration": 0}, "flick left 1200 px"),
+            ({"pixels": 40, "notches": 1}, "scroll"), ({"axis": ["x"], "pixels": {"a": 1}}, "scroll"),
+        ):
+            with self.subTest(args):
+                self.finish(self.send(session, "scroll", **args))
+                self.assertEqual(self.mac.do("look")["captions"], ["machands: " + caption])
+
+
+class FlickTest(MacTest):
+    def flick(self, session, **args):
+        self.began, self.before = self.mac.clock(), len(self.mac.posted())
+        return self.send(session, "scroll", **dict({"pixels": 6000, "flick": True}, **args))
+
+    def events(self):
+        return [e for e in self.mac.posted()[self.before:] if e["kind"] == "scrollWheel"]
+
+    def scrolled(self, slot=1):
+        return -sum(e["offsets"][slot] for e in self.events())
+
+    def test_a_flick_adds_up_and_follows_the_decay(self):
+        session = self.hello()
+        for pixels, axis, slot, milliseconds in ((6000, "vertical", 1, 500), (-6000, "horizontal", 0, 500), (100000, "horizontal", 0, 10000), (3, "vertical", 1, 300)):
+            with self.subTest(pixels=pixels, axis=axis):
+                self.assertTrue(self.finish(self.flick(session, pixels=pixels, axis=axis, duration=milliseconds))["ok"])
+                done, seconds = 0, milliseconds / 1000
+                for event in self.events():
+                    self.assertEqual((event["unit"], event["offsets"][1 - slot]), ("pixel", 0))
+                    self.assertLess(event["offsets"][slot] * pixels, 0)
+                    done -= event["offsets"][slot]
+                    passed = (event["at"] - self.began) / seconds
+                    share = (1 - math.exp(-5 * min(1, passed))) / (1 - math.exp(-5))
+                    self.assertAlmostEqual(done, pixels * share, delta=0.51)
+                self.assertEqual(done, pixels)
+
+    def test_a_short_flick_is_the_known_series(self):
+        self.assertTrue(self.finish(self.flick(self.hello(), pixels=1000, duration=50))["ok"])
+        self.assertEqual([e["offsets"] for e in self.events()], [[0, -636], [0, -235], [0, -86], [0, -31], [0, -12]])
+
+    def test_a_flick_takes_its_duration_and_a_second_by_default(self):
+        session = self.hello()
+        for lag in (0, 0.007):
+            self.mac.set("lag", lag)
+            for args, seconds in (({}, 1), ({"duration": None}, 1), ({"duration": 200}, 0.2), ({"duration": 10000}, 10)):
+                with self.subTest(args=args, lag=lag):
+                    reply = self.flick(session, pixels=100000, **args)
+                    self.assertIn("pending", reply)
+                    self.assertTrue(self.finish(reply)["ok"])
+                    self.assertAlmostEqual(self.events()[-1]["at"] - self.began, seconds, delta=0.02)
+                    self.assertEqual(self.scrolled(), 100000)
+
+    def test_a_flick_without_a_duration_to_fill_is_one_event(self):
+        for pixels in (300, -300):
+            with self.subTest(pixels):
+                self.assertTrue(self.finish(self.flick(self.hello(), pixels=pixels, duration=0))["ok"])
+                self.assertEqual([e["offsets"] for e in self.events()], [[0, -pixels]])
+
+    def test_a_clock_that_is_set_back_does_not_turn_a_flick_around(self):
+        self.mac.advance(10)
+        job = self.flick(self.hello())
+        self.mac.advance(0.3)
+        self.mac.do("set_clock_back", 2)
+        self.assertTrue(self.finish(job)["ok"])
+        self.assertTrue(all(e["offsets"][1] < 0 for e in self.events()))
+        self.assertEqual(self.scrolled(), 6000)
+
+    def assertStopped(self, error, reason):
+        self.assertIn(reason, error)
+        done = self.scrolled()
+        self.assertTrue(0 < done < 6000, done)
+        self.assertTrue(error.endswith("; scrolled %d of 6000 px" % done), (done, error))
+
+    def test_every_guard_stops_a_flick_at_once_and_says_how_far_it_came(self):
+        for name, trip, reason in (
+            ("owner scroll", lambda: self.mac.do("owner", "scrollWheel"), "refused: the owner"),
+            ("owner key", lambda: self.mac.do("owner", "keyDown"), "refused: the owner"),
+            ("stop file", lambda: self.mac.set("stopFile", True), "refused: the stop file"),
+            ("locked screen", lambda: self.mac.set("locked", True), "refused: the screen is locked"),
+            ("secure input", lambda: self.mac.set("secure", True), "refused: secure input"),
+            ("watch off", lambda: self.mac.do("tap_off"), "refused: the takeover watch"),
+        ):
+            with self.subTest(name):
+                for flag in ("secure", "stopFile", "locked"):
+                    self.mac.set(flag, False)
+                self.mac.advance(6)
+                job = self.flick(self.hello())
+                self.mac.advance(0.101)
+                trip()
+                before = self.scrolled()
+                self.assertStopped(self.finish(job)["error"], reason)
+                self.mac.advance(5)
+                self.assertEqual(self.scrolled(), before)
+
+    def test_a_flick_ends_with_its_session(self):
+        session = self.hello()
+        job = self.flick(session)
+        self.mac.advance(0.1)
+        self.send(session, "bye")
+        before = self.scrolled()
+        self.assertStopped(self.finish(job)["error"], "the flick stopped: its session ended")
+        self.mac.advance(5)
+        self.assertEqual(self.scrolled(), before)
+
+    def test_a_flick_ends_when_its_client_gives_up(self):
+        job = self.flick(self.hello())
+        self.mac.advance(0.1)
+        self.assertEqual(self.mac.raw({"op": "cancel", "job": job["pending"]})["count"], "scrolled %d of 6000 px" % self.scrolled())
+        before = self.scrolled()
+        self.mac.advance(5)
+        self.assertEqual(self.scrolled(), before)
+
+    def test_a_flick_ends_when_its_client_vanishes(self):
+        job = self.flick(self.hello(), duration=10000)
+        self.mac.advance(3.1)
+        before = self.scrolled()
+        self.mac.advance(20)
+        self.assertEqual(self.scrolled(), before)
+        self.assertStopped(self.finish(job)["error"], "the flick stopped: its client went away")
+
+    def test_the_count_of_a_flick_up_or_left_has_no_sign(self):
+        job = self.flick(self.hello(), pixels=-6000)
+        self.mac.advance(0.1)
+        self.assertEqual(self.mac.raw({"op": "cancel", "job": job["pending"]})["count"], "scrolled %d of 6000 px" % -self.scrolled())
+
+    def test_no_other_input_starts_while_a_flick_runs(self):
+        first, second = self.hello(), self.hello()
+        job = self.flick(first)
+        self.mac.advance(0.1)
+        for session in (first, second):
+            for op, args in INPUTS + [("scroll", {"pixels": 9, "flick": True}), ("launch", {"app": "App"}), ("bring", {"address": 77})]:
+                with self.subTest(op=op, same=session == first):
+                    self.assertRefused(self.finish(self.send(session, op, **args)))
+        self.assertTrue(self.send(second, "state")["ok"])
+        self.assertTrue(self.finish(job)["ok"])
+        self.assertEqual(self.scrolled(), 6000)
+        self.assertEqual({e["kind"] for e in self.mac.posted()}, {"scrollWheel"})
+        self.assertTrue(self.send(second, "click", x=10, y=10)["ok"])
+
+    def test_input_is_free_again_once_the_client_of_a_flick_is_gone(self):
+        session = self.hello()
+        self.flick(session)
+        self.send(session, "bye")
+        self.assertTrue(self.send(self.hello(), "click", x=10, y=10)["ok"])
+        self.flick(self.hello(), duration=10000)
+        self.mac.advance(3.1)
+        self.assertTrue(self.send(self.hello(), "click", x=10, y=10)["ok"])
+
+    def test_no_flick_starts_while_a_text_is_typed(self):
+        session = self.hello()
+        job = self.send(session, "type", text="x" * 100)
+        self.mac.advance(0.1)
+        self.assertRefused(self.finish(self.flick(session)))
+        self.assertTrue(self.finish(job)["ok"])
+        self.assertEqual(self.events(), [])
 
 
 class PasswordFieldTest(MacTest):

@@ -622,6 +622,10 @@ end
 function commands.call(body) return Machands.call(body) end
 function commands.advance(seconds) advance(seconds) end
 function commands.clock() return mac.clock end
+function commands.set_clock_back(seconds)
+  mac.clock = mac.clock - seconds
+  for _, timer in ipairs(timers) do timer.at = timer.at - seconds end
+end
 function commands.set(name, value) mac[name] = value end
 function commands.front()
   return { landed = front.landed, asked = front.asked, longestWait = front.longestWait, panelWaits = front.panelWaits, pid = front.pid, switched = front.switched }
