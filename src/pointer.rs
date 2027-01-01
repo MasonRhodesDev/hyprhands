@@ -163,6 +163,13 @@ impl<W: Wire> Pointer<W> {
         self.wire.settle()
     }
 
+    pub fn let_go_on_error<T>(&self, button: Button, done: Result<T>) -> Result<T> {
+        done.map_err(|e| match self.release(button) {
+            Ok(()) => e.context(format!("the {} button was let go where the pointer was", button.name())),
+            Err(_) => e,
+        })
+    }
+
     fn let_go(&self, button: Button) -> Result<()> {
         let mut grip = self.grip();
         grip.with(button)?.remove(&button);
@@ -373,6 +380,24 @@ mod tests {
         p.release(Button::Right).unwrap();
         assert_eq!(wire.events(), [Down(Button::Right), Up(Button::Right)]);
         assert_eq!(wire.processed(), 2);
+    }
+
+    #[test]
+    fn a_release_that_cannot_reach_its_point_lets_go_and_still_reports_why() {
+        let (p, wire) = pointer();
+        p.press(Button::Left).unwrap();
+        p.press(Button::Right).unwrap();
+        let error = format!("{:#}", p.let_go_on_error(Button::Left, Err::<(), _>(anyhow!("-5, 10 is outside"))).unwrap_err());
+        assert!(error.contains("left button was let go") && error.contains("-5, 10 is outside"), "{error}");
+        assert_eq!(wire.events(), [Down(Button::Left), Down(Button::Right), Up(Button::Left)]);
+    }
+
+    #[test]
+    fn a_failed_release_of_a_free_button_sends_nothing_and_claims_nothing() {
+        let (p, wire) = pointer();
+        let error = p.let_go_on_error(Button::Left, Err::<(), _>(anyhow!("not held"))).unwrap_err();
+        assert_eq!(format!("{error:#}"), "not held");
+        assert_eq!(wire.events(), []);
     }
 
     #[test]

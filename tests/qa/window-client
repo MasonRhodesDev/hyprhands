@@ -115,17 +115,17 @@ def round_half_up(n):
     return math.floor(n + 0.5)
 
 
-def pointer(address, log, op, x, y):
+def pointer(log, op, x, y, **window):
     open(log, "w").close()
-    call(op=op, origin="window", address=address, x=x, y=y)
+    call(op=op, origin="window", x=x, y=y, **window)
     time.sleep(0.5)
     events = [e[3:].split(";") for e in open(log).read().replace("m", "M").split("M") if e.startswith("\x1b[<")]
-    assert events, f"{op} at {x}, {y} did not reach {address}"
+    assert events, f"{op} at {x}, {y} did not reach the window that logs to {log}"
     scale = hyprctl("monitors")[0]["scale"]
     seen = [int(n) for n in events[-1][1:]]
     assert all(abs(n - want * scale) <= 2 for n, want in zip(seen, (x, y))), (seen, x, y, scale)
     assert op != "click" or any(e[0] == "0" for e in events), events
-    print(f"{op} at {x}, {y} in {address} arrived at {seen} px, scale {scale}")
+    print(f"{op} at {x}, {y} in {window} arrived at {seen} px, scale {scale}")
 
 
 red, red_log = open_window("red", RED)
@@ -134,8 +134,16 @@ time.sleep(1.5)
 capture(red, RED, BLUE)
 width, height = capture(blue, BLUE, RED)["frame"][2:]
 for address, log in ((red, red_log), (blue, blue_log)):
-    pointer(address, log, "move", 37, 53)
-    pointer(address, log, "click", 120, 80)
+    pointer(log, "move", 37, 53, address=address)
+    pointer(log, "click", 120, 80, address=address)
+for outside in ({"address": blue, "x": -5, "y": 10}, {"address": "0xdead", "x": 10, "y": 10}):
+    call(op="down", origin="window", address=blue, x=60, y=60)
+    open(blue_log, "w").close()
+    refused(op="up", origin="window", **outside)
+    time.sleep(0.5)
+    assert open(blue_log).read().endswith("m"), "the button is still down"
+call(op="down", origin="window", address=blue, x=60, y=60)
+call(op="up", origin="window", address="0xdead")
 refused(op="click", origin="window", address=blue, x=width, y=10)
 refused(op="click", origin="window", address=blue, x=-1, y=10)
 refused(op="click", address=blue, x=10, y=10)
@@ -149,9 +157,22 @@ dispatch(f'hl.dsp.window.float({{ action = "toggle", window = "address:{red}" }}
 dispatch(f'hl.dsp.window.move({{ x = -101, y = 57, relative = false, window = "address:{red}" }})')
 cut = capture(red, RED, BLUE)
 assert cut["frame"][:2] == [-101, 57] and cut["region"][:2] == [0, 57], cut
-pointer(red, red_log, "click", 141, 80)
+pointer(red_log, "click", 141, 80, address=red)
 refused(op="click", origin="window", address=red, x=100, y=80)
 dispatch(f'hl.dsp.window.move({{ workspace = "special:magic", follow = true, window = "address:{red}" }})')
 capture(red, RED, BLUE)
+open_window("other", BLUE)
+time.sleep(0.5)
+call(op="focus", address=red)
+window = call(op="state")[0]["window"]["address"]
+assert window == red, f"the agent focused {red} on a special workspace, but its window is {window}"
+pointer(red_log, "click", 141, 80)
+call(op="bring", address=red)
+time.sleep(0.5)
+workspace = next(c for c in hyprctl("clients") if c["address"] == red)["workspace"]["name"]
+assert workspace == "1", f"bring left the window on {workspace}"
+special = hyprctl("monitors")[0]["specialWorkspace"]["name"]
+assert call(op="state")[0]["window"]["address"] == red
+print(f"bring took the window from a special workspace to workspace {workspace}, special workspace shown after that: {special!r}")
 serve.stdin.close()
 assert serve.wait(10) == 0

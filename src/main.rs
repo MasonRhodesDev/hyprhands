@@ -196,7 +196,7 @@ fn bench(args: &Args) -> Result<()> {
             let (x, y) = (c["at"][0].as_f64().unwrap_or(0.0) - monitor.x, c["at"][1].as_f64().unwrap_or(0.0) - monitor.y);
             json!({"class": c["class"], "title": c["title"], "pid": c["pid"], "frame": [x, y, c["size"][0], c["size"][1]]})
         }),
-        None => server::agent_window(&instance, monitor)?,
+        None => server::agent_window(&instance, monitor, None)?,
     };
     let Some(win) = win else {
         println!("a11y tree          no window on {}", monitor.name);

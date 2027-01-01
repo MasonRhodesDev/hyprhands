@@ -22,7 +22,7 @@ use crate::theme::Theme;
 use crate::screentext;
 use crate::scroll::Scroll;
 use crate::takeover::{Outcome, Takeover};
-use crate::window::{Origin, Placement, address};
+use crate::window::{self, Origin, Placement, address, has_a_point};
 use crate::wl::Wl;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -308,14 +308,7 @@ impl Server {
     }
 
     fn window(&self) -> Result<Option<Value>> {
-        if let Some(addr) = &self.claimed {
-            let ws = hypr::monitors(&self.hypr)?.into_iter().find(|m| m.name == self.monitor.name).map(|m| m.workspace);
-            let clients = self.hypr.query("clients")?;
-            if clients.as_array().into_iter().flatten().any(|c| c["address"] == addr.as_str() && c["workspace"]["id"].as_i64() == ws) {
-                return self.client(addr);
-            }
-        }
-        agent_window(&self.hypr, &self.monitor)
+        agent_window(&self.hypr, &self.monitor, self.claimed.as_deref())
     }
 
     /// Any window by address, wherever it is, shaped like `window()`'s.
@@ -330,8 +323,12 @@ impl Server {
         }))
     }
 
+    fn monitor_now(&self) -> Result<Monitor> {
+        hypr::monitors(&self.hypr)?.into_iter().find(|m| m.name == self.monitor.name).ok_or_else(|| anyhow!("monitor {} is gone", self.monitor.name))
+    }
+
     fn place(&mut self, address: &str) -> Result<Placement> {
-        self.monitor = hypr::monitors(&self.hypr)?.into_iter().find(|m| m.name == self.monitor.name).ok_or_else(|| anyhow!("monitor {} is gone", self.monitor.name))?;
+        self.monitor = self.monitor_now()?;
         Placement::find(&self.hypr.query("clients")?, &self.monitor, address)
     }
 
@@ -340,6 +337,7 @@ impl Server {
             return Ok(Cow::Borrowed(req));
         }
         let placement = match Origin::parse(req)? {
+            Origin::Window { .. } if !has_a_point(req) => return Ok(Cow::Borrowed(req)),
             Origin::Monitor => return Ok(Cow::Borrowed(req)),
             Origin::Window { address: Some(address) } => self.place(address)?,
             Origin::Window { address: None } => {
@@ -363,6 +361,10 @@ impl Server {
                 }
                 self.input(op, &req)
             });
+            let result = match Button::parse(req) {
+                Ok(button) if op == "up" => self.pointer.let_go_on_error(button, result),
+                _ => result,
+            };
             let outcome = Outcome { cursor: self.hypr.cursor().ok(), held: self.pointer.is_holding(), may_warp: !OPS_THAT_NEVER_WARP.contains(&op) };
             self.takeover.lock().unwrap().end(outcome, Instant::now());
             return result.map(|v| (v, None));
@@ -623,13 +625,11 @@ impl Server {
             }
             "bring" => {
                 let addr = req["address"].as_str().unwrap_or_default();
-                let ws = hypr::monitors(&self.hypr)?.into_iter().find(|m| m.name == self.monitor.name).map(|m| m.workspace);
+                let monitor = self.monitor_now()?;
                 let clients = self.hypr.query("clients")?;
-                let at = clients.as_array().into_iter().flatten().find(|c| c["address"] == addr).and_then(|c| c["workspace"]["id"].as_i64());
-                if let (Some(ws), Some(at)) = (ws, at)
-                    && ws != at
-                {
-                    self.hypr.move_window_silent(addr, ws)?;
+                let at = clients.as_array().into_iter().flatten().find(|c| c["address"] == addr).and_then(|c| c["workspace"]["name"].as_str());
+                if at.is_some_and(|name| !monitor.is_active(name)) {
+                    self.hypr.move_window_silent(addr, monitor.workspace)?;
                 }
                 self.focus(addr)?;
                 self.claimed = Some(addr.to_owned());
@@ -747,18 +747,13 @@ fn refusal(takeover: &Takeover) -> Option<String> {
     })
 }
 
-/// The agent's window: the most recently focused one on the driven monitor's current workspace,
-/// not Hyprland's active window, which follows the owner around the other monitors. Its frame is in
-/// the monitor's logical space.
-pub fn agent_window(hypr: &Instance, monitor: &Monitor) -> Result<Option<Value>> {
-    let ws = hypr::monitors(hypr)?.into_iter().find(|m| m.name == monitor.name).map(|m| m.workspace);
+/// The agent's window: the claimed one, or else the most recently focused one, on a workspace the
+/// driven monitor shows now, not Hyprland's active window, which follows the owner around the other
+/// monitors. Its frame is in the monitor's logical space.
+pub fn agent_window(hypr: &Instance, monitor: &Monitor, claimed: Option<&str>) -> Result<Option<Value>> {
+    let Some(now) = hypr::monitors(hypr)?.into_iter().find(|m| m.name == monitor.name) else { return Ok(None) };
     let clients = hypr.query("clients")?;
-    let here = clients
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|c| c["workspace"]["id"].as_i64() == ws && c["mapped"].as_bool().unwrap_or(true) && !c["hidden"].as_bool().unwrap_or(false))
-        .min_by_key(|c| c["focusHistoryID"].as_i64().unwrap_or(i64::MAX));
+    let here = window::agents(&clients, &now, claimed);
     Ok(here.map(|c| {
         let (x, y) = (c["at"][0].as_f64().unwrap_or(0.0) - monitor.x, c["at"][1].as_f64().unwrap_or(0.0) - monitor.y);
         json!({

@@ -191,7 +191,9 @@ pub struct Monitor {
     pub workspace: i64,
     pub focused: bool,
     #[serde(skip)]
-    shown_workspaces: Vec<String>,
+    active_workspace: String,
+    #[serde(skip)]
+    special_workspace: String,
 }
 
 impl Monitor {
@@ -211,12 +213,17 @@ impl Monitor {
             scale,
             workspace: m["activeWorkspace"]["id"].as_i64().unwrap_or(0),
             focused: m["focused"].as_bool().unwrap_or(false),
-            shown_workspaces: ["activeWorkspace", "specialWorkspace"].iter().filter_map(|shown| m[*shown]["name"].as_str()).filter(|name| !name.is_empty()).map(str::to_owned).collect(),
+            active_workspace: m["activeWorkspace"]["name"].as_str().unwrap_or_default().to_owned(),
+            special_workspace: m["specialWorkspace"]["name"].as_str().unwrap_or_default().to_owned(),
         })
     }
 
     pub fn shows(&self, workspace: &str) -> bool {
-        self.shown_workspaces.iter().any(|shown| shown == workspace)
+        !workspace.is_empty() && (self.is_active(workspace) || workspace == self.special_workspace)
+    }
+
+    pub fn is_active(&self, workspace: &str) -> bool {
+        workspace == self.active_workspace
     }
 }
 
