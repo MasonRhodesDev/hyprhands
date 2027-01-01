@@ -30,8 +30,12 @@ _loader.exec_module(machands)
 
 class Mac:
     def __init__(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.home.name, ".local/state/machands")
+        self.state_dir.mkdir(parents=True)
         self.lua = subprocess.Popen(
-            [LUA, str(HERE / "hammerspoon.lua")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8"
+            [LUA, str(HERE / "hammerspoon.lua")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
+            env=dict(os.environ, HOME=self.home.name),
         )
         self.at_time = []
         self.reload()
@@ -40,6 +44,7 @@ class Mac:
         self.lua.stdin.close()
         self.lua.stdout.close()
         self.lua.wait()
+        self.home.cleanup()
 
     def do(self, command, *args):
         self.lua.stdin.write(json.dumps({"do": command, "args": args, "n": len(args)}) + "\n")
