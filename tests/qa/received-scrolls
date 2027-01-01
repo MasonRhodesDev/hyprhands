@@ -1,0 +1,9 @@
+#!/bin/sh
+log=/tmp/events.log
+grep -v -e '-> ' "$log" |
+  grep -o 'wl_pointer#[0-9]*\.axis[a-z0-9_]*(.*)' |
+  grep -v relative_direction |
+  sed -E 's/^wl_pointer#[0-9]+\.//; s/^(axis|axis_stop)\([0-9]+, /\1(/' > /tmp/received
+: > "$log"
+cat /tmp/received
+printf '%s\n' "$@" | cmp - /tmp/received

@@ -21,6 +21,7 @@ mod pointer;
 mod proto;
 mod redact;
 mod screentext;
+mod scroll;
 mod server;
 mod takeover;
 mod theme;
