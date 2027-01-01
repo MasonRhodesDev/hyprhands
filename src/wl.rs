@@ -7,6 +7,7 @@
 //! the split hypruse (MIT, Ilyas Khallouki) settled on after absolute virtual-pointer motion
 //! misbehaved on multi-monitor setups (hyprwm/Hyprland#6749).
 
+use crate::format::Format;
 use crate::keymap::{self, Combo, Keymap};
 use crate::pointer::VirtualPointer;
 use anyhow::{Context, Result, anyhow, bail};
@@ -65,7 +66,7 @@ impl Drop for Shm {
     }
 }
 
-/// A captured frame, already in the buffer; `rgb()` and `qoi()` convert it.
+/// A captured frame, already in the buffer; `rgb()` and `encode()` convert it.
 pub struct Frame<'a> {
     pub width: u32,
     pub height: u32,
@@ -98,10 +99,8 @@ impl Frame<'_> {
         Ok(out)
     }
 
-    /// Lossless QOI: an order of magnitude faster to encode than PNG, and Pillow reads it.
-    pub fn qoi(&self) -> Result<Vec<u8>> {
-        let rgb = self.rgb()?;
-        qoi::encode_to_vec(&rgb, self.width, self.height).map_err(|e| anyhow!("qoi: {e}"))
+    pub fn encode(&self, format: Format) -> Result<Vec<u8>> {
+        format.encode(&self.rgb()?, self.width, self.height)
     }
 }
 
@@ -384,7 +383,7 @@ mod tests {
     #[test]
     fn qoi_round_trips() {
         let f = frame(&XRGB, wl_shm::Format::Xrgb8888, false);
-        let encoded = f.qoi().unwrap();
+        let encoded = f.encode(Format::Qoi).unwrap();
         let (header, pixels) = qoi::decode_to_vec(&encoded).unwrap();
         assert_eq!((header.width, header.height), (2, 2));
         assert_eq!(pixels, f.rgb().unwrap());

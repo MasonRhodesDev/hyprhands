@@ -190,6 +190,8 @@ pub struct Monitor {
     pub scale: f64,
     pub workspace: i64,
     pub focused: bool,
+    #[serde(skip)]
+    shown_workspaces: Vec<String>,
 }
 
 impl Monitor {
@@ -209,7 +211,12 @@ impl Monitor {
             scale,
             workspace: m["activeWorkspace"]["id"].as_i64().unwrap_or(0),
             focused: m["focused"].as_bool().unwrap_or(false),
+            shown_workspaces: ["activeWorkspace", "specialWorkspace"].iter().filter_map(|shown| m[*shown]["name"].as_str()).filter(|name| !name.is_empty()).map(str::to_owned).collect(),
         })
+    }
+
+    pub fn shows(&self, workspace: &str) -> bool {
+        self.shown_workspaces.iter().any(|shown| shown == workspace)
     }
 }
 
@@ -255,5 +262,19 @@ mod tests {
         .unwrap();
         assert_eq!((m.width.round(), m.height.round()), (960.0, 1707.0));
         assert_eq!(m.workspace, 2);
+    }
+
+    #[test]
+    fn hello_describes_a_monitor_without_its_workspace_names() {
+        let m = Monitor::from_json(&json!({
+            "name": "DP-1", "id": 1, "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1,
+            "activeWorkspace": {"address": "2", "id": 2, "type": "normal", "name": "2"},
+            "specialWorkspace": {"address": "special:magic", "type": "special", "name": "special:magic"}, "focused": true
+        }))
+        .unwrap();
+        assert_eq!(
+            json!(m),
+            json!({"name": "DP-1", "id": 1, "x": 0.0, "y": 0.0, "width": 1920.0, "height": 1080.0, "scale": 1.0, "workspace": 2, "focused": true})
+        );
     }
 }

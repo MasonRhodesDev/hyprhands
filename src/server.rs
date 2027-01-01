@@ -1,8 +1,8 @@
 //! The session: one driven monitor, the ops an agent loop calls, and the takeover watch.
 //!
 //! Every coordinate in and out is in the driven monitor's logical space with its top-left at
-//! 0,0 (the one display an agent like jev believes it has); the server adds the monitor's origin
-//! before touching the compositor.
+//! 0,0 (the one display an agent like jev believes it has), or a window's with `origin: "window"`;
+//! the server adds the window's and the monitor's origin before touching the compositor.
 //!
 //! The server never writes the owner's config: it reads binds and options (config.rs) and uses
 //! only dispatchers that act on windows and the cursor.
@@ -11,6 +11,7 @@ use crate::a11y::{self, A11y};
 use crate::config::Config;
 use crate::cursor::RobotCursor;
 use crate::drag::{Drag, Glide, Point, Stage};
+use crate::format::Format;
 use crate::hypr::{self, EventHub, Instance, Monitor};
 use crate::keyboards::{self, Evdev, KeySource};
 use crate::keymap;
@@ -21,9 +22,11 @@ use crate::theme::Theme;
 use crate::screentext;
 use crate::scroll::Scroll;
 use crate::takeover::{Outcome, Takeover};
+use crate::window::{Origin, Placement, address};
 use crate::wl::Wl;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,6 +39,7 @@ const LAUNCH_WAIT: Duration = Duration::from_secs(10);
 /// Ops that put input on the seat: refused once the owner took over or pressed the panic file.
 const INPUT_OPS: [&str; 13] = ["click", "down", "up", "drag", "move", "scroll", "key", "type", "focus", "bring", "launch", "spawn", "action"];
 const OPS_THAT_NEVER_WARP: [&str; 5] = ["move", "scroll", "down", "up", "drag"];
+const OPS_AT_A_POINT: [&str; 6] = ["move", "click", "down", "up", "drag", "scroll"];
 
 pub fn stop_file() -> PathBuf {
     hypr::runtime_dir().join("hyprhands-stop")
@@ -326,6 +330,26 @@ impl Server {
         }))
     }
 
+    fn place(&mut self, address: &str) -> Result<Placement> {
+        self.monitor = hypr::monitors(&self.hypr)?.into_iter().find(|m| m.name == self.monitor.name).ok_or_else(|| anyhow!("monitor {} is gone", self.monitor.name))?;
+        Placement::find(&self.hypr.query("clients")?, &self.monitor, address)
+    }
+
+    fn with_points_on_the_monitor<'r>(&mut self, op: &str, req: &'r Value) -> Result<Cow<'r, Value>> {
+        if !OPS_AT_A_POINT.contains(&op) {
+            return Ok(Cow::Borrowed(req));
+        }
+        let placement = match Origin::parse(req)? {
+            Origin::Monitor => return Ok(Cow::Borrowed(req)),
+            Origin::Window { address: Some(address) } => self.place(address)?,
+            Origin::Window { address: None } => {
+                let win = self.window()?.ok_or_else(|| anyhow!("no agent window to point in"))?;
+                self.place(win["address"].as_str().unwrap_or_default())?
+            }
+        };
+        placement.to_monitor(req).map(Cow::Owned)
+    }
+
     pub fn handle(&mut self, req: &Value) -> Result<(Value, Option<Vec<u8>>)> {
         let op = req["op"].as_str().ok_or_else(|| anyhow!("request without an op"))?;
         if INPUT_OPS.contains(&op) {
@@ -333,10 +357,11 @@ impl Server {
             let found_at = self.pointer.is_holding().then(|| self.hypr.cursor().ok()).flatten();
             self.takeover.lock().unwrap().begin(found_at, Instant::now());
             let result = self.ensure_driving().and_then(|()| {
+                let req = self.with_points_on_the_monitor(op, req)?;
                 if let Some(o) = &self.feedback.overlay {
-                    o.caption(req["caption"].as_str().map_or_else(|| describe(op, req), str::to_owned));
+                    o.caption(req["caption"].as_str().map_or_else(|| describe(op, &req), str::to_owned));
                 }
-                self.input(op, req)
+                self.input(op, &req)
             });
             let outcome = Outcome { cursor: self.hypr.cursor().ok(), held: self.pointer.is_holding(), may_warp: !OPS_THAT_NEVER_WARP.contains(&op) };
             self.takeover.lock().unwrap().end(outcome, Instant::now());
@@ -370,10 +395,17 @@ impl Server {
     }
 
     fn screenshot(&mut self, req: &Value) -> Result<(Value, Option<Vec<u8>>)> {
+        let format = Format::parse(req)?;
+        let window = match address(req)? {
+            Some(_) if !req["region"].is_null() => bail!("a screenshot takes an \"address\" or a \"region\", not both"),
+            Some(address) => Some((address, self.place(address)?)),
+            None => None,
+        };
         let region = req.get("region").and_then(Value::as_array).map(|r| {
             let n = |i: usize| r.get(i).and_then(Value::as_f64).unwrap_or(0.0).round() as i32;
             (n(0), n(1), n(2), n(3))
         });
+        let region = window.map_or(region, |(_, placement)| Some(placement.visible.px()));
         let started = Instant::now();
         let name = self.monitor.name.clone();
         let logical_w = region.map_or(self.monitor.width, |r| f64::from(r.2));
@@ -387,14 +419,17 @@ impl Server {
         let frame = frame?;
         let captured = started.elapsed();
         let (w, h) = (frame.width, frame.height);
-        let qoi = frame.qoi()?;
-        Ok((
-            json!({
-                "format": "qoi", "width": w, "height": h, "scale": f64::from(w) / logical_w,
-                "ms": {"capture": captured.as_secs_f64() * 1e3, "encode": (started.elapsed() - captured).as_secs_f64() * 1e3},
-            }),
-            Some(qoi),
-        ))
+        let image = frame.encode(format)?;
+        let mut reply = json!({
+            "format": format.name(), "width": w, "height": h, "scale": f64::from(w) / logical_w,
+            "ms": {"capture": captured.as_secs_f64() * 1e3, "encode": (started.elapsed() - captured).as_secs_f64() * 1e3},
+        });
+        if let Some((address, placement)) = window {
+            reply["address"] = address.into();
+            reply["frame"] = json!(placement.frame);
+            reply["region"] = json!(placement.visible);
+        }
+        Ok((reply, Some(image)))
     }
 
     /// The agent window's (or `address`'s) accessibility tree as OSWorld XML, and with `"text": true`
