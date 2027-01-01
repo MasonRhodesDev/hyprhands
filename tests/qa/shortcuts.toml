@@ -1,0 +1,76 @@
+name     = "hyprhands-shortcuts"
+profile  = "plain-hyprland"
+snapshot = "session-ready"
+
+[[setup]]
+push = { src = "../../target/release/hyprhands", dst = "/usr/local/bin/hyprhands", mode = "0755" }
+
+[[setup]]
+push = { src = "shortcuts-client", dst = "/usr/local/bin/shortcuts-client", mode = "0755" }
+
+[[setup]]
+session = "timeout 30 foot true"
+
+[[step]]
+id = "the-restored-guest-answers-promptly"
+do = { session = '''prompt=0; for i in $(seq 90); do if timeout 0.5 hyprctl version > /dev/null && timeout 2 foot true; then prompt=$((prompt + 1)); else prompt=0; fi; [ $prompt -ge 8 ] && exit 0; sleep 1; done; exit 1''' }
+
+[[step]]
+id = "bind-by-name-and-by-position"
+do = { session = "shortcuts-client bind 2>&1" }
+
+[[step]]
+id = "a-real-keyboard-presses-v"
+do = { vmkit = ["keys", "ctrl", "alt", "shift", "v"] }
+settle_ms = 700
+
+[[step]]
+id = "a-real-keyboard-presses-b"
+do = { vmkit = ["keys", "ctrl", "alt", "shift", "b"] }
+settle_ms = 700
+
+[[step]]
+id = "a-real-keyboard-presses-3"
+do = { vmkit = ["keys", "ctrl", "alt", "shift", "3"] }
+settle_ms = 700
+
+[[step]]
+id = "the-real-keyboard-fired-each-bind"
+do = { session = 'test "$(tr "\n" " " < /tmp/fired)" = "name-v position-b wrong-key "' }
+
+[[step]]
+id = "presses-on-us"
+do = { session = "shortcuts-client us press 2>&1" }
+
+[[step]]
+id = "types-on-us"
+do = { session = "shortcuts-client us type 2>&1; code=$?; pkill foot; exit $code" }
+
+[[step]]
+id = "presses-on-de"
+do = { session = "shortcuts-client de press 2>&1" }
+
+[[step]]
+id = "types-on-de"
+do = { session = "shortcuts-client de type 2>&1; code=$?; pkill foot; exit $code" }
+
+[[step]]
+id = "us-again"
+do = { hyprctl = ["eval", "hl.config({ input = { kb_layout = \"us\" } })"] }
+settle_ms = 500
+
+[[step]]
+id = "drive-until-the-owner-takes-over"
+do = { session = "setsid -f shortcuts-client takeover > /tmp/takeover.log 2>&1; for i in $(seq 100); do [ -e /tmp/waiting ] && exit 0; sleep 0.1; done; cat /tmp/takeover.log; exit 1" }
+
+[[step]]
+id = "the-owner-presses-a-key"
+do = { vmkit = ["keys", "a"] }
+
+[[step]]
+id = "the-press-of-the-owner-stopped-it"
+do = { session = "for i in $(seq 200); do [ -e /tmp/took-over ] && break; sleep 0.1; done; cat /tmp/takeover.log; [ -e /tmp/took-over ]" }
+
+[[step]]
+id = "binds-on-modifiers-and-repeated-modifiers-are-refused"
+do = { session = "shortcuts-client guard 2>&1" }

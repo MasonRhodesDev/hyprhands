@@ -601,7 +601,9 @@ impl Server {
             }
             "key" => {
                 let combo = keymap::parse_combo(req["combo"].as_str().unwrap_or_default())?;
-                if let Some(bind) = self.config.swallowed_by(&combo)
+                self.config = Config::load(&self.hypr)?;
+                let km = keymap::for_combo(&combo, &self.config.layout)?;
+                if let Some(bind) = self.config.swallowed_by(&combo, &km)
                     && !req["allow_bind"].as_bool().unwrap_or(false)
                 {
                     bail!(
@@ -612,7 +614,7 @@ impl Server {
                     );
                 }
                 self.focus_agent_window()?;
-                self.wl.combo(&combo)?;
+                self.wl.combo(&combo, &km)?;
             }
             "type" => {
                 self.focus_agent_window()?;
