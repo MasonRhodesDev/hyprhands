@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+FIRED, TYPED = "/tmp/fired", "/tmp/typed"
+BINDS = {"V": "name-v", "code:56": "position-b", "Z": "name-z", "code:29": "position-29", "3": "wrong-key"}
+PRESSES = {
+    "us": {"v": ["name-v"], "b": ["position-b"], "z": ["name-z"], "y": ["position-29"]},
+    "de": {"v": ["name-v"], "b": ["position-b"], "z": ["name-z", "position-29"], "y": []},
+}
+MODS = "ctrl+alt+shift+"
+
+
+def request(**req):
+    body = json.dumps(req).encode()
+    serve.stdin.write(struct.pack(">I", len(body)) + body)
+    serve.stdin.flush()
+    return json.loads(serve.stdout.read(struct.unpack(">I", serve.stdout.read(4))[0]))
+
+
+def call(**req):
+    reply = request(**req)
+    assert reply["ok"], f"{req} failed: {reply}"
+    return reply
+
+
+def refused(because, **req):
+    reply = request(**req)
+    assert not reply["ok"], f"{req} was accepted: {reply}"
+    assert because in reply["error"], (because, reply)
+    print(f"refused as it should be: {reply['error']}")
+
+
+def evaluate(lua):
+    done = subprocess.run(["hyprctl", "eval", lua], check=True, capture_output=True, text=True)
+    assert done.stdout.strip() == "ok", (lua, done.stdout)
+
+
+def content(path, wanted):
+    deadline = time.monotonic() + 2
+    while open(path, "rb").read() != wanted and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.3)
+    return open(path, "rb").read()
+
+
+def fires(names, press):
+    open(FIRED, "w").close()
+    press()
+    deadline = time.monotonic() + 2
+    while len(open(FIRED).read().split()) < len(names) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.3)
+    return sorted(open(FIRED).read().split())
+
+
+def arrives(wanted, **req):
+    open(TYPED, "w").close()
+    call(**req)
+    got = content(TYPED, wanted)
+    assert got == wanted, f"{req} arrived as {got!r}, not {wanted!r}"
+    print(f"{req} arrived as {got.decode()!r}")
+
+
+def bind():
+    for key, name in BINDS.items():
+        evaluate(f'hl.bind("CTRL + ALT + SHIFT + {key}", hl.dsp.exec_cmd("echo {name} >> {FIRED}"))')
+    open(FIRED, "w").close()
+    seen = json.loads(subprocess.run(["hyprctl", "-j", "binds"], check=True, capture_output=True).stdout)
+    print([(b["key"], b["keycode"]) for b in seen if b["modmask"] == 13])
+
+
+def press_all(layout):
+    evaluate(f'hl.config({{ input = {{ kb_layout = "{layout}" }} }})')
+    wrong = []
+    for key, names in PRESSES[layout].items():
+        fired = fires(names, lambda: call(op="key", combo=MODS + key, allow_bind=True))
+        print(f"{layout}: {MODS}{key} fired {fired}, wanted {names}")
+        if fired != names:
+            wrong.append((key, fired, names))
+    assert not wrong, f"{layout}: wrong binds fired: {wrong}"
+    for key, names in PRESSES[layout].items():
+        if names:
+            fired = fires([], lambda: refused("owner's compositor bind", op="key", combo=MODS + key))
+            assert fired == [], fired
+
+
+def type_all():
+    open(TYPED, "w").close()
+    call(op="launch", argv=["foot", "sh", "-c", f"stty raw -echo; exec cat >> {TYPED}"])
+    time.sleep(0.5)
+    arrives("héllo €Жß漢".encode(), op="type", text="héllo €Жß漢")
+    arrives(b"\x03", op="key", combo="ctrl+c")
+    arrives("ñandú".encode(), op="type", text="ñandú")
+    for combo, wanted in {"A": "A", "3": "3", "?": "?", "€": "€", "enter": "\r", "tab": "\t", "Left": "\x1b[D", "ctrl+a": "\x01", "alt+x": "\x1bx"}.items():
+        arrives(wanted.encode(), op="key", combo=combo)
+    every = "".join(map(chr, range(0x21, 0x7f)))
+    arrives(every.encode(), op="type", text=every)
+
+
+if sys.argv[1] == "bind":
+    bind()
+    sys.exit()
+
+serve = subprocess.Popen(["hyprhands", "serve", "--monitor", "Virtual-1", "--no-notify"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+print("hyprhands", hashlib.sha256(open(shutil.which("hyprhands"), "rb").read()).hexdigest()[:12])
+if sys.argv[1] == "takeover":
+    assert call(op="state")["takeover"] is None
+    fired = fires(["name-v"], lambda: call(op="key", combo=MODS + "v", allow_bind=True))
+    assert fired == ["name-v"], fired
+    time.sleep(1)
+    assert call(op="state")["takeover"] is None, "the press of hyprhands counted as the owner"
+    open("/tmp/waiting", "w").close()
+    deadline = time.monotonic() + 20
+    while call(op="state")["takeover"] is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    fired = fires([], lambda: refused("owner took over", op="key", combo=MODS + "v", allow_bind=True))
+    assert fired == [], fired
+    refused("owner took over", op="type", text="x")
+    time.sleep(6)
+    fired = fires(["name-v"], lambda: call(op="key", combo=MODS + "v", allow_bind=True))
+    assert fired == ["name-v"], fired
+    os.rename("/tmp/waiting", "/tmp/took-over")
+elif sys.argv[2] == "type":
+    evaluate(f'hl.config({{ input = {{ kb_layout = "{sys.argv[1]}" }} }})')
+    type_all()
+else:
+    press_all(sys.argv[1])
+serve.stdin.close()
+assert serve.wait(10) == 0
