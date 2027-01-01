@@ -1,0 +1,48 @@
+name     = "hyprhands-move"
+profile  = "plain-hyprland"
+snapshot = "session-ready"
+
+[[setup]]
+push = { src = "../../target/release/hyprhands", dst = "/usr/local/bin/hyprhands", mode = "0755" }
+
+[[setup]]
+session = "timeout 30 foot true"
+
+[hyprhands]
+argv = ["hyprhands", "serve", "--monitor", "Virtual-1"]
+
+[[step]]
+id = "app-that-logs-motion"
+do = { hyprhands = { op = "launch", argv = ["foot", "sh", "-c", '''stty raw -echo; printf '\033[?1003h\033[?1016h'; exec cat >> /tmp/motion.log'''] } }
+settle_ms = 1200
+
+[[step]]
+id = "start"
+do = { hyprhands = { op = "move", x = 200, y = 200 } }
+settle_ms = 500
+
+[[step]]
+id = "forget-start"
+do = { session = ": > /tmp/motion.log" }
+
+[[step]]
+id = "jump"
+do = { hyprhands = { op = "move", x = 900, y = 600 } }
+settle_ms = 500
+
+[[step]]
+id = "jump-is-one-motion"
+do = { session = '''seen=$(grep -o '<35;[0-9]*;[0-9]*M' /tmp/motion.log | sort -u | wc -l); echo "$seen positions"; [ "$seen" -eq 1 ]''' }
+
+[[step]]
+id = "forget-jump"
+do = { session = ": > /tmp/motion.log" }
+
+[[step]]
+id = "glide"
+do = { hyprhands = { op = "move", x = 200, y = 200, steps = 20, duration = 400 } }
+settle_ms = 500
+
+[[step]]
+id = "glide-is-a-path"
+do = { session = '''seen=$(grep -o '<35;[0-9]*;[0-9]*M' /tmp/motion.log | sort -u | wc -l); echo "$seen positions"; [ "$seen" -ge 15 ] && [ "$seen" -le 20 ]''' }

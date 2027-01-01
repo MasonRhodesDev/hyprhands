@@ -10,7 +10,7 @@
 use crate::a11y::{self, A11y};
 use crate::config::Config;
 use crate::cursor::RobotCursor;
-use crate::drag::{Drag, Point, Stage};
+use crate::drag::{Drag, Glide, Point, Stage};
 use crate::hypr::{self, EventHub, Instance, Monitor};
 use crate::keyboards::{self, Evdev, KeySource};
 use crate::keymap;
@@ -464,9 +464,22 @@ impl Server {
         Ok(())
     }
 
+    fn stage(&self) -> Result<PointerStage<'_>> {
+        Ok(PointerStage { server: self, cursor: self.hypr.cursor()?, started: Instant::now() })
+    }
+
+    fn glide_to(&self, to: Point, glide: &Glide) -> Result<()> {
+        let mut stage = self.stage()?;
+        let from = self.to_local(stage.cursor);
+        if let Some(o) = &self.feedback.overlay {
+            o.jump(from, to);
+        }
+        glide.travel(from, to, &mut stage)
+    }
+
     fn drag(&self, drag: &Drag) -> Result<()> {
         self.pointer.ensure_free(drag.button)?;
-        let mut stage = DragStage { server: self, cursor: self.hypr.cursor()?, started: Instant::now() };
+        let mut stage = self.stage()?;
         if let Some(o) = &self.feedback.overlay {
             o.jump(drag.from, drag.to);
         }
@@ -502,7 +515,13 @@ impl Server {
 
     fn input(&mut self, op: &str, req: &Value) -> Result<Value> {
         match op {
-            "move" => self.move_to(Self::arg_f64(req, "x")?, Self::arg_f64(req, "y")?)?,
+            "move" => {
+                let (x, y) = (Self::arg_f64(req, "x")?, Self::arg_f64(req, "y")?);
+                match Glide::requested(req)? {
+                    Some(glide) => self.glide_to((x, y), &glide)?,
+                    None => self.move_to(x, y)?,
+                }
+            }
             "click" => {
                 let button = Button::parse(req)?;
                 let (x, y) = (Self::arg_f64(req, "x")?, Self::arg_f64(req, "y")?);
@@ -634,13 +653,13 @@ impl Server {
     }
 }
 
-struct DragStage<'a> {
+struct PointerStage<'a> {
     server: &'a Server,
     cursor: Point,
     started: Instant,
 }
 
-impl Stage for DragStage<'_> {
+impl Stage for PointerStage<'_> {
     fn place(&mut self, (x, y): Point) -> Result<()> {
         let (gx, gy) = self.server.to_global(x, y);
         self.server.hypr.move_cursor(gx, gy)?;
