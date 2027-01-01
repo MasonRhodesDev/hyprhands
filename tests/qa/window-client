@@ -8,6 +8,7 @@ import time
 import zlib
 
 RED, BLUE = (200, 30, 30), (30, 60, 200)
+UP = bytes(range(256)) * 2
 OUT = sys.argv[1]
 serve = subprocess.Popen(["hyprhands", "serve", "--monitor", "Virtual-1", "--no-notify"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
@@ -49,7 +50,9 @@ def decode_png(data):
     raw, stride, rows, above = zlib.decompress(packed), width * 3, [], bytes(width * 3)
     for y in range(height):
         kind, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
-        for i in range(stride if kind else 0):
+        if kind == 2:
+            row = bytes(map(UP.__getitem__, map(int.__add__, row, above)))
+        for i in range(stride if kind in (1, 3, 4) else 0):
             a, b, c = row[i - 3] if i > 2 else 0, above[i], above[i - 3] if i > 2 else 0
             row[i] = (row[i] + (a, b, (a + b) // 2, paeth(a, b, c))[kind - 1]) & 255
         rows.append(bytes(row))

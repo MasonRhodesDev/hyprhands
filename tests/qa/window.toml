@@ -12,6 +12,10 @@ push = { src = "window-client", dst = "/usr/local/bin/window-client", mode = "07
 session = "timeout 30 foot true"
 
 [[step]]
+id = "the-restored-guest-settles"
+do = { wait_ms = 15000 }
+
+[[step]]
 id = "at-scale-1"
 do = { session = "window-client /tmp/scale-1 2>&1" }
 
