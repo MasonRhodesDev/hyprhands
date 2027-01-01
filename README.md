@@ -196,8 +196,9 @@ of an `argv`. They and `bring` reply once the window is in front, or with an err
 `tree` replies with a list of `nodes` instead of XML.
 `screenshot` replies with JPEG or PNG and ignores `region` and `address`. `origin` is ignored too, so
 every point counts from the top left of the screen. There is no `config`, `action`, `down`, `up` or `drag`,
-and `move` ignores `steps` and `duration` and always jumps. `scroll` takes only `notches` and always
-scrolls vertically, so it ignores `axis`, `pixels`, `flick` and `duration`.
+and `move` ignores `steps` and `duration` and always jumps. `scroll` takes `notches` or
+`lines`, with an optional `x` and `y`. It always scrolls vertically, so it ignores `axis`, `pixels`,
+`flick` and `duration`.
 
 Coordinates are logical points of the driven screen. The tree comes back as a flat list of AX
 nodes with ids that `press` (AXPress) and the `ax_*` requests act on, valid for the last two trees.
