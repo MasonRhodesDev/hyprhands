@@ -12,8 +12,8 @@ push = { src = "window-client", dst = "/usr/local/bin/window-client", mode = "07
 session = "timeout 30 foot true"
 
 [[step]]
-id = "the-restored-guest-settles"
-do = { wait_ms = 15000 }
+id = "the-restored-guest-answers-promptly"
+do = { session = '''prompt=0; for i in $(seq 90); do if timeout 0.5 hyprctl version > /dev/null && timeout 2 foot true; then prompt=$((prompt + 1)); else prompt=0; fi; [ $prompt -ge 8 ] && exit 0; sleep 1; done; exit 1''' }
 
 [[step]]
 id = "at-scale-1"
