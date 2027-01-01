@@ -182,11 +182,16 @@ Then:
 
 ```
 machands shot | click X Y | type TEXT | key cmd+space | scroll N | tree | press ID | state
+machands windows                  the windows on the screen, each with its ID
+machands shot --window ID         or --region X Y W H
+machands click X Y --window [ID]  X Y in that window, or in the front window without an ID; the same
+                                  for move X Y and scroll N --at X Y
+machands scroll --pixels N        finer than notches; also --horizontal, --flick and --duration MS
 machands open APP [URL]           returns once a window of APP is in front, and says so if URL
                                   brought no new window
 machands serve                    the hyprhands framed protocol on stdio, for jev over ssh
 machands mcp                      an MCP server on stdio (screenshot, click, type_text, key,
-                                  scroll, tree, press, state, open_app)
+                                  scroll, tree, press, state, windows, open_app)
 machands stop | resume            refuse all input until resume
 ```
 
@@ -194,11 +199,18 @@ machands stop | resume            refuse all input until resume
 request matches. `launch` and `spawn` take an `app` name with an optional `url` and `args` instead
 of an `argv`. They and `bring` reply once the window is in front, or with an error after 20 seconds.
 `tree` replies with a list of `nodes` instead of XML.
-`screenshot` replies with JPEG or PNG and ignores `region` and `address`. `origin` is ignored too, so
-every point counts from the top left of the screen. There is no `config`, `action`, `down`, `up` or `drag`,
-and `move` ignores `steps` and `duration` and always jumps. `scroll` takes `notches` or
-`lines`, with an optional `x` and `y`. It always scrolls vertically, so it ignores `axis`, `pixels`,
-`flick` and `duration`.
+The options of `screenshot`, `click`, `move` and `scroll` mean the same as in the table above, and what
+the Mac cannot do is refused with an error. It differs from Linux in this:
+
+- `screenshot` replies with `jpeg` (default) or `png`, in native resolution unless `logical` is true. A
+  `region` must be wholly on the screen, and the reply has it in whole points.
+- An `address` is an ID from `windows`, `state` or `find_window`. Without one, `origin: "window"` means
+  the front window. A window that is minimized, hidden or on another Space or display is refused.
+- `scroll` sends a notch as 3 lines and takes only whole `pixels`. `lines` is an amount that only the Mac
+  has, and there positive is up or left. A `flick` stops when input is refused (see below) or its client
+  is gone, and the error says `scrolled N of M px`.
+- `click` has the `left` and `right` button. `move` always jumps, so `steps` and `duration` are refused.
+  There is no `config`, `action`, `down`, `up` or `drag`.
 
 Coordinates are logical points of the driven screen. The tree comes back as a flat list of AX
 nodes with ids that `press` (AXPress) and the `ax_*` requests act on, valid for the last two trees.
@@ -214,9 +226,9 @@ off and Hammerspoon turns it on again by itself, because machands is not told. A
 config reload comes back latched, so restart `serve` after a reload.
 
 All input is also refused while the stop file exists, while the screen is locked, while macOS
-secure input is on, and while another text is still being typed. machands does not read or write
-a field that macOS marks as a password field, or one whose mark it cannot read, so a password or
-Touch ID prompt is always the owner's.
+secure input is on, and while another text is still being typed or a flick runs. machands does not
+read or write a field that macOS marks as a password field, or one whose mark it cannot read, so a
+password or Touch ID prompt is always the owner's.
 
 Text goes only to its target window. `open` returns once a window of the app is in front and has the
 focus, and that window becomes the target. If that takes more than 20 seconds, if the owner uses the
