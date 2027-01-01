@@ -90,8 +90,21 @@ impl Placement {
     }
 }
 
+pub fn has_a_point(req: &Value) -> bool {
+    ["x", "y", "from", "to"].iter().any(|key| !req[*key].is_null())
+}
+
 fn point(x: &Value, y: &Value) -> Option<Point> {
     x.as_f64().zip(y.as_f64())
+}
+
+pub fn agents<'a>(clients: &'a Value, monitor: &Monitor, claimed: Option<&str>) -> Option<&'a Value> {
+    let shown = || clients.as_array().into_iter().flatten().filter(|c| c["workspace"]["name"].as_str().is_some_and(|name| monitor.shows(name)));
+    shown().find(|c| claimed.is_some_and(|address| c["address"] == address)).or_else(|| {
+        shown()
+            .filter(|c| c["mapped"].as_bool().unwrap_or(true) && !c["hidden"].as_bool().unwrap_or(false))
+            .min_by_key(|c| c["focusHistoryID"].as_i64().unwrap_or(i64::MAX))
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -241,6 +254,42 @@ mod tests {
                 assert!(placed(client_with("workspace", workspace.clone()), &monitor).is_err(), "{workspace}");
             }
         }
+    }
+
+    fn open_window(address: &str, workspace: Value, focused: i64) -> Value {
+        json!({"address": address, "mapped": true, "hidden": false, "workspace": workspace, "focusHistoryID": focused})
+    }
+
+    fn picked(clients: &Value, monitor: &Monitor, claimed: Option<&str>) -> Option<String> {
+        agents(clients, monitor, claimed).map(|c| c["address"].as_str().unwrap().to_owned())
+    }
+
+    #[test]
+    fn the_agent_keeps_the_window_it_chose_while_the_monitor_shows_it() {
+        let clients = json!([open_window("0xa", normal(1, "1"), 1), open_window("0xb", normal(1, "1"), 0), open_window("0xc", magic(), 2), open_window("0xd", normal(5, "mail"), 3)]);
+        let open = monitor_showing(normal(1, "1"), magic(), [0, 0], [1920, 1080], 1.0);
+        assert_eq!(picked(&clients, &open, Some("0xa")).as_deref(), Some("0xa"));
+        assert_eq!(picked(&clients, &open, Some("0xc")).as_deref(), Some("0xc"));
+        assert_eq!(picked(&clients, &full_hd(), Some("0xc")).as_deref(), Some("0xb"));
+        assert_eq!(picked(&clients, &open, Some("0xd")).as_deref(), Some("0xb"));
+    }
+
+    #[test]
+    fn without_a_choice_the_agent_gets_the_last_focused_window_that_can_be_seen() {
+        let mut tab = open_window("0xa", normal(1, "1"), 0);
+        tab["hidden"] = json!(true);
+        let clients = json!([tab, open_window("0xb", magic(), 1), open_window("0xc", normal(1, "1"), 3), open_window("0xd", normal(1, "1"), 2)]);
+        assert_eq!(picked(&clients, &full_hd(), None).as_deref(), Some("0xd"));
+        assert_eq!(picked(&clients, &monitor_showing(normal(1, "1"), magic(), [0, 0], [1920, 1080], 1.0), None).as_deref(), Some("0xb"));
+        assert_eq!(picked(&json!([]), &full_hd(), None), None);
+    }
+
+    #[test]
+    fn a_request_has_a_point_when_it_names_any_part_of_one() {
+        for req in [json!({"x": 1}), json!({"y": "2"}), json!({"from": [1, 2]}), json!({"to": []})] {
+            assert!(has_a_point(&req), "{req}");
+        }
+        assert!(!has_a_point(&json!({"op": "up", "origin": "window", "x": null})));
     }
 
     #[test]

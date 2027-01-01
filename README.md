@@ -117,7 +117,7 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | `scroll` with `axis`, `pixels` or `flick` | `axis` is `vertical` (default) or `horizontal`; `pixels` is a finer amount than `notches`, from -100000 to 100000 and positive for down or right, sent as a smooth scroll of that length (a notch is sent as 15), and the app decides how far it moves; `flick: true` spreads the `pixels` over a `duration` of 0 to 10000 ms (default 1000), starts at about five times the average speed and decays, and stops with an error if you take over on the way |
 | `down`, `up` | press a mouse `button` (`left` by default, `right`, `middle`) and keep it down, then let it go; with `x` and `y` the pointer moves there first |
 | `drag` | press a `button` at `from`, move to `to` and let go, both `[x, y]` in the same px; `steps` from 1 to 1000 (default 20) spread over a `duration` of 0 to 10000 ms (default 400) |
-| any of these with `origin: "window"` | every point counts from the top left of a window's frame, still in logical px: the window with the `address`, or the agent's window without one; a point outside the visible part of the window is refused |
+| any of these with `origin: "window"` | every point counts from the top left of a window's frame, still in logical px: the window with the `address`, or the agent's window without one; a point outside the visible part of the window is refused, and so is an `address` without `origin: "window"` |
 | `key` | a `combo` like `ctrl+shift+t`; `allow_bind` to trigger one of your binds |
 | `type` | any Unicode `text` |
 | `launch`, `spawn` | an `argv`; `launch` waits for its window |
@@ -133,11 +133,15 @@ point lands on it. The window must be on the workspace that the driven monitor s
 height]` in the monitor's logical px. They differ only when part of the window is off the monitor.
 For a pixel at `px`, `py` and the `scale` from the reply, the point to click is `px / scale +
 region[0]`, `py / scale + region[1]`. If the whole window is on the monitor, `px / scale`, `py /
-scale` with `origin: "window"` is the same point.
+scale` with `origin: "window"` is the same point. While a window is animated, the frame is already
+the one it will have at the end, so wait for the animation before you capture a window that was just
+opened or moved.
 
 A held button is let go when the session pauses or stops, when the connection drops, and on SIGTERM,
 SIGINT and SIGHUP. Moving the mouse past the tolerance during a hold pauses the session, however fast
-requests arrive. An `up` is refused during the pause and fails with "not held" after it.
+requests arrive. An `up` is refused during the pause and fails with "not held" after it. An `up` that
+cannot reach its point, such as one outside the window, fails but still lets the button go, where the
+pointer is then.
 `src/proto.rs` and `src/server.rs` are the reference.
 
 ## Themes
