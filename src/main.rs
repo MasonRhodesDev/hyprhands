@@ -12,6 +12,7 @@ mod config;
 mod hypr;
 mod drag;
 mod draw;
+mod format;
 mod keyboards;
 mod keymap;
 mod cursor;
@@ -25,6 +26,7 @@ mod scroll;
 mod server;
 mod takeover;
 mod theme;
+mod window;
 mod wl;
 
 use anyhow::{Context, Result, bail};
