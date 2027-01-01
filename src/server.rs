@@ -692,7 +692,8 @@ impl Server {
             return Ok(json!({"address": null, "note": "launched, but no window opened in time (a single-instance app may have reused one)"}));
         };
         self.claimed = Some(address.clone());
-        let window = self.client(&address).ok().flatten();
+        let read = || self.client(&address).ok().flatten();
+        let window = if floating.is_some() { launch::with_settled_frame(read, std::thread::sleep) } else { read() };
         Ok(launch::reply(&address, window.as_ref(), floating.as_ref()))
     }
 

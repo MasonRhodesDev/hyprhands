@@ -2,8 +2,12 @@ use crate::hypr::Monitor;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 const SIDE_PX: RangeInclusive<f64> = 1.0..=65535.0;
+const FRAME_READ_EVERY: Duration = Duration::from_millis(50);
+const SAME_FRAME_READS: u32 = 8;
+const MOST_FRAME_READS: u32 = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Floating {
@@ -50,6 +54,21 @@ fn whole_px_pair(req: &Value, name: &str, shape: &str) -> Result<Option<(f64, f6
     };
     let (a, b) = pair.ok_or_else(|| anyhow!("{name:?} is {value}, not {shape} in px"))?;
     Ok(Some((a.round(), b.round())))
+}
+
+pub fn with_settled_frame(mut read: impl FnMut() -> Option<Value>, mut sleep: impl FnMut(Duration)) -> Option<Value> {
+    let mut window = read()?;
+    let mut same = 0;
+    for _ in 0..MOST_FRAME_READS {
+        if same == SAME_FRAME_READS {
+            break;
+        }
+        sleep(FRAME_READ_EVERY);
+        let next = read()?;
+        same = if next["frame"] == window["frame"] { same + 1 } else { 0 };
+        window = next;
+    }
+    Some(window)
 }
 
 pub fn reply(address: &str, window: Option<&Value>, floating: Option<&Floating>) -> Value {
@@ -152,6 +171,43 @@ mod tests {
                 assert!(refusal(&json!({name: wrong}), &full_hd()).contains(&format!("{name:?}")), "{name}: {wrong}");
             }
         }
+    }
+
+    fn settled(frame_at: impl Fn(u32) -> Option<i64>) -> (Option<Value>, u32) {
+        let mut reads = 0;
+        let mut slept = Duration::ZERO;
+        let window = with_settled_frame(
+            || {
+                reads += 1;
+                frame_at(reads - 1).map(|width| json!({"frame": [0, 0, width, 100]}))
+            },
+            |time| slept += time,
+        );
+        assert_eq!(slept, FRAME_READ_EVERY * (reads - 1));
+        (window.map(|w| w["frame"][2].clone()), reads)
+    }
+
+    #[test]
+    fn a_frame_that_stays_the_same_is_settled() {
+        assert_eq!(settled(|_| Some(200)), (Some(json!(200)), 1 + SAME_FRAME_READS));
+    }
+
+    #[test]
+    fn a_frame_that_the_app_refuses_after_the_open_is_read_again() {
+        for refused_at in 1..=SAME_FRAME_READS {
+            assert_eq!(settled(|read| Some(if read < refused_at { 200 } else { 800 })), (Some(json!(800)), 1 + refused_at + SAME_FRAME_READS));
+        }
+    }
+
+    #[test]
+    fn a_frame_that_never_settles_is_the_last_one_read() {
+        assert_eq!(settled(|read| Some(read.into())), (Some(json!(MOST_FRAME_READS)), 1 + MOST_FRAME_READS));
+    }
+
+    #[test]
+    fn a_window_that_closes_before_its_frame_settles_is_gone() {
+        assert_eq!(settled(|_| None), (None, 1));
+        assert_eq!(settled(|read| (read < 3).then_some(200)), (None, 4));
     }
 
     const FLOATING: Floating = Floating { size: None, position: None };

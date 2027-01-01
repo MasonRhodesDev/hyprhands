@@ -121,7 +121,7 @@ hyprhands overlay-check             show the overlay and confirm captures stay c
 | `key` | a `combo` like `ctrl+shift+t`; `allow_bind` to trigger one of your binds |
 | `type` | any Unicode `text` |
 | `launch`, `spawn` | an `argv`; `launch` waits for its window and replies with its `address` and `pid` (`null` if the window is already gone) |
-| `launch` with `floating`, `size` or `position` | `floating: true` opens the window floating; `size` is `[width, height]`, each from 1 to 65535, and `position` is `[x, y]` of its top left, both in the monitor's logical px, and either one makes the window float; the reply also has the `frame` `[x, y, width, height]` that the window really got |
+| `launch` with `floating`, `size` or `position` | `floating: true` opens the window floating; `size` is `[width, height]`, each from 1 to 65535, and `position` is `[x, y]` of its top left, both in the monitor's logical px, and either one makes the window float; the reply also has the `frame` `[x, y, width, height]` that the window got |
 | `focus`, `bring` | a window by `address`; `bring` moves it to the driven monitor |
 | `close` | asks the window with the `address` to close and waits up to 3 seconds; replies with `closed`, and with a `note` if the window is still open; `force: true` kills its process instead |
 | `action` | an AT-SPI action by `name` (`click`, `press`, ...) on the node whose `ref` the tree gave; replies `accepted` |
@@ -136,6 +136,12 @@ height]` in the monitor's logical px. They differ only when part of the window i
 For a pixel at `px`, `py` and the `scale` from the reply, the point to click is `px / scale +
 region[0]`, `py / scale + region[1]`. If the whole window is on the monitor, `px / scale`, `py /
 scale` with `origin: "window"` is the same point.
+
+An app can refuse the `size` that `launch` asks for. Hyprland then resizes the window around its center
+just after it opens, so the top left moves away from the `position` too. `launch` therefore replies once
+the `frame` has stayed the same for 0.4 seconds, or after about 2 seconds if it keeps changing. An app
+that answers later than that can still change it, and `state` has the current `frame` of the agent's
+window.
 
 `close` is refused unless the `address` is exactly that of an open window. Hyprland gives the address
 of a closed window to a later one, so forget an address once its window is gone. Without `force` the app

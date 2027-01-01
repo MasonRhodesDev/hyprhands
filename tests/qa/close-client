@@ -51,8 +51,8 @@ def alive(pid):
     return os.path.exists(f"/proc/{pid}")
 
 
-def launch(name, **geometry):
-    reply = call(op="launch", argv=["foot", "-a", name, "sleep", "600"], **geometry)
+def launch(name, *options, **geometry):
+    reply = call(op="launch", argv=["foot", "-a", name, *options, "sleep", "600"], **geometry)
     command = open(f"/proc/{reply['pid']}/cmdline").read().split("\0")
     assert command[:3] == ["foot", "-a", name], command
     c = client(reply["address"])
@@ -85,6 +85,15 @@ assert placed["frame"] == POSITION + SIZE, placed
 print(f"placed: pid {placed['pid']}, frame {placed['frame']}, global {c['at']}")
 floating, c = launch("floating", floating=True)
 assert c["floating"] and floating["frame"][2:] == c["size"], (floating, c)
+
+stubborn, c = launch("stubborn", "-f", "monospace:size=120", size=[60, 50], position=[400, 300])
+time.sleep(1.5)
+later = client(stubborn["address"])
+print(f"asked for 60x50 at 400,300: replied {stubborn['frame']}, later global {later['at']} {later['size']}")
+assert later["size"] != [60, 50], later
+assert stubborn["frame"] == [a - o for a, o in zip(later["at"], AT)] + later["size"], (stubborn, later)
+answer, gone = close(stubborn)
+assert answer["closed"] and gone == [stubborn["address"]], (answer, gone)
 
 command = ["foot", "-a", "never", "sleep", "600"]
 refused("floating", op="launch", argv=command, floating=False, size=SIZE)
